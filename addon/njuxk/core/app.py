@@ -12,6 +12,10 @@
   ``TaskCard.apply_state`` 同步「开始/继续」与「停止」的可用性与文案；
 - **收藏实时同步**：收藏切换 / 清空收藏 / 清空任务后都调
   ``CoursePage.refresh_favorite_badges()``，使选课页徽标与本地收藏集一致；
+- **同课程多任务**：任务唯一键 ``task_id``（``teaching_class_id#随机后缀``），
+  重复点「加入抢课」即新增独立任务；任务卡「开始时间」可自定义（默认平台批次
+  开始时间，严格校验不早于当前、不晚于批次结束），改动即时重排倒计时；某任务
+  成功后自动停止同课程其余任务；
 - **账号数据（收藏 / 任务按学号绑定 + 任务持久化）**：登录成功后
   ``load_account_data`` 写入当前学号并加载该账号的收藏与抢课任务；任务增删 /
   状态迁移 / 参数改动即时落盘（进度计数节流），重启后 ``_restore_tasks``
@@ -53,6 +57,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import fields
 
@@ -431,7 +436,7 @@ class XkApp(QObject):
                 task = GrabTask.from_dict(record)
                 if task is None:
                     continue
-                tid = task.teaching_class_id
+                tid = task.task_id
                 # 仅当用户此前希望任务运行（want_running）且运行时状态为运行/等待时
                 # 才自动继续；用户已停止的任务（want_running=False）恢复为已停止，
                 # 绝不自动开始
@@ -447,6 +452,8 @@ class XkApp(QObject):
                 card = self.task_page.add_task(
                     self._task_record_to_course(record),
                     begin_time=task.begin_time,
+                    end_time=task.end_time,
+                    task_id=task.task_id,
                 )
                 if card is None:
                     continue
@@ -515,7 +522,7 @@ class XkApp(QObject):
 
     def _remove_all_tasks_blocking(self, timeout: float = _CLEAR_ALL_STOP_TIMEOUT):
         """停止并移除调度器里的全部任务（等工作线程到达终态，避免僵尸 worker）。"""
-        tids = [t.teaching_class_id for t in self.scheduler.tasks()]
+        tids = [t.task_id for t in self.scheduler.tasks()]
         if not tids:
             return []
         tid_set = set(tids)
@@ -524,7 +531,7 @@ class XkApp(QObject):
         while time.monotonic() < deadline:
             tasks = [
                 t for t in self.scheduler.tasks()
-                if t.teaching_class_id in tid_set
+                if t.task_id in tid_set
             ]
             if all(t.state != TaskState.RUNNING for t in tasks):
                 break
@@ -688,29 +695,57 @@ class XkApp(QObject):
     def _on_grab_requested(self, teaching_class_id):
         """课程页/收藏页单卡「加入抢课」→ 创建任务加入任务页与调度器并启动。
 
-        重复创建（任务已存在）时由 ``TaskPage.add_task`` 弹「任务已存在」提示，
-        不重复启动、不弹「已加入」。
+        同一课程**允许创建多个任务**：每次点击都生成唯一 ``task_id``，因此重复
+        点击「加入抢课」会新增一条独立任务（例如先快后慢两个任务）。
         """
         course = self._find_course(teaching_class_id)
         if course is None:
             return
+        existing = sum(
+            1 for t in self.scheduler.tasks()
+            if t.teaching_class_id == course.teaching_class_id
+        )
+        task_id = self._new_task_id(course.teaching_class_id)
         card = self.task_page.add_task(
             course,
             begin_time=self._batch_begin_time(course.batch_code),
+            end_time=self._batch_end_time(course.batch_code),
+            task_id=task_id,
         )
         task = self._build_task(course, card)
         if self.scheduler.add_task(task):
-            self.scheduler.start(teaching_class_id)
+            self.scheduler.start(task_id)
             self._persist_tasks(force=True)
+            if existing:
+                title = "已加入抢课任务（重复任务）"
+                content = (
+                    f"「{course.course_name}」已有 {existing} 个抢课任务，"
+                    f"本次为第 {existing + 1} 个"
+                )
+            else:
+                title = "已加入抢课任务"
+                content = f"「{course.course_name}」已加入抢课"
             InfoBar.info(
-                title="已加入抢课任务",
-                content=f"「{course.course_name}」已加入抢课",
+                title=title,
+                content=content,
                 orient=Qt.Orientation.Vertical,
                 isClosable=True,
                 duration=3000,
                 position=InfoBarPosition.TOP_RIGHT,
                 parent=self._info_parent(),
             )
+
+    @staticmethod
+    def _new_task_id(teaching_class_id) -> str:
+        """生成任务唯一键：``teaching_class_id#随机后缀``（同课程多任务不冲突）。"""
+        return f"{teaching_class_id}#{uuid.uuid4().hex[:8]}"
+
+    def _find_task_by_course(self, teaching_class_id):
+        """按 ``teaching_class_id`` 找调度器里的第一个任务（无则 None）。"""
+        for task in self.scheduler.tasks():
+            if task.teaching_class_id == teaching_class_id:
+                return task
+        return None
 
     def _on_grab_all_requested(self, teaching_class_ids):
         """收藏页「一键开始全部抢课」→ 批量创建任务并启动全部。
@@ -719,7 +754,7 @@ class XkApp(QObject):
         只补建尚未存在的任务，避免重复弹「已加入」提示。
         """
         for tid in teaching_class_ids:
-            if self.scheduler.get_task(tid) is None:
+            if self._find_task_by_course(tid) is None:
                 self._on_grab_requested(tid)
         self.scheduler.start_all()
         logging.info("一键开始全部抢课：%d 个任务", len(teaching_class_ids))
@@ -729,6 +764,7 @@ class XkApp(QObject):
         cfg = card.config()
         return GrabTask(
             teaching_class_id=course.teaching_class_id,
+            task_id=card.task_id,
             course_name=course.course_name,
             course_number=course.course_number,
             course_kind=course.course_kind,
@@ -1195,9 +1231,9 @@ class XkApp(QObject):
         ``_clearAllReady`` 回主线程清卡片并提示。
         """
         tids = [
-            card.teaching_class_id
+            card.task_id
             for card in self.task_page.getCards()
-            if getattr(card, "teaching_class_id", None) is not None
+            if getattr(card, "task_id", None) is not None
         ]
         self.scheduler.stop_all()
         logging.info("一键清空：停止全部任务（共 %d 个）", len(tids))
@@ -1213,7 +1249,7 @@ class XkApp(QObject):
         while time.monotonic() < deadline:
             tasks = [
                 t for t in self.scheduler.tasks()
-                if t.teaching_class_id in tid_set
+                if t.task_id in tid_set
             ]
             if all(t.state != TaskState.RUNNING for t in tasks):
                 break
@@ -1279,7 +1315,7 @@ class XkApp(QObject):
         if card is not None:
             card.set_status(msg)
 
-    def _on_task_finished(self, teaching_class_id, ok, msg):
+    def _on_task_finished(self, task_id, ok, msg):
         """任务终态：更新卡片、弹 InfoBar；成功时标记 is_choose="1"。
 
         - 任务已被移除（``task is None``）→ 忽略；
@@ -1289,27 +1325,32 @@ class XkApp(QObject):
           ``is_choose`` 标记为 ``"1"``（默认不从收藏移除，避免误删）；
         - 失败 → 卡片「失败」+ ``InfoBar.warning``。
         """
-        task = self.scheduler.get_task(teaching_class_id)
+        task = self.scheduler.get_task(task_id)
         if task is None:
             return
         if task.state == TaskState.STOPPED:
             return
+        # 同一课程可能有多个任务：收藏标记/课程名一律用课程号，不用任务键
+        course_id = task.teaching_class_id
         # 终态强制落盘（保存成功/失败结果与计数）
         self._persist_tasks(force=True)
         # 兜底：服务端 msg 可能为 null/空，拼接前统一清洗，绝不出现 "...None"
         msg = (msg or "").strip()
-        card = self.task_page.get_task(teaching_class_id)
+        card = self.task_page.get_task(task_id)
         if card is not None:
             card.set_finished(ok, msg)
         if ok:
+            # 同一课程可能有多个任务：一旦其中一个成功，其余同课程任务立即停止，
+            # 避免已选中后仍继续发请求（既无意义又有风控风险）。
+            self._stop_sibling_tasks(task)
             if self._setting is not None:
                 state.update_favorite(
-                    self._setting, teaching_class_id, {"is_choose": "1"}
+                    self._setting, course_id, {"is_choose": "1"}
                 )
                 self.favorites_page.refresh_list()
             InfoBar.success(
                 title="抢课成功",
-                content=f"「{self._course_name(teaching_class_id)}」{msg}",
+                content=f"「{self._course_name(course_id)}」{msg}",
                 orient=Qt.Orientation.Vertical,
                 isClosable=True,
                 duration=5000,
@@ -1327,14 +1368,30 @@ class XkApp(QObject):
                 parent=self._info_parent(),
             )
 
-    def _course_name(self, teaching_class_id) -> str:
-        task = self.scheduler.get_task(teaching_class_id)
+    def _stop_sibling_tasks(self, finished_task):
+        """停止同一课程下其余仍在运行/等待的任务（一个成功即全部收手）。
+
+        只停未到终态的同课程任务；``stop()`` 会经 ``taskStateChanged`` 更新对应
+        卡片状态并触发落盘，无需在此重复处理。
+        """
+        for other in self.scheduler.tasks():
+            if other.task_id == finished_task.task_id:
+                continue
+            if other.teaching_class_id != finished_task.teaching_class_id:
+                continue
+            if other.state in (TaskState.SUCCESS, TaskState.FAILED, TaskState.STOPPED):
+                continue
+            self.scheduler.stop(other.task_id)
+
+    def _course_name(self, key) -> str:
+        """课程名：先按任务键查任务，再按课程号查课程；都没有则回退 key。"""
+        task = self.scheduler.get_task(key)
         if task is not None and task.course_name:
             return task.course_name
-        course = self._find_course(teaching_class_id)
+        course = self._find_course(key)
         if course is not None:
             return course.course_name
-        return teaching_class_id
+        return key
 
     # ------------------------------------------------------------------
     # 账号菜单（MainPage 顶栏）：退出登录

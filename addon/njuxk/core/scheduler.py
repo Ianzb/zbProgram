@@ -4,7 +4,7 @@
 - 抢课任务跑在**插件自有** ``ThreadPoolExecutor``（不用宿主池：限速与退避会
   ``sleep`` 阻塞线程，占满宿主池会饿死其他插件）；
 - 工作线程 → UI 只经 ``pyqtSignal`` 回传，严禁直接操作 QWidget；
-- 定时开始用 ``QTimer``（1s 心跳）在主线程倒计时，到点后提交任务。
+- 定时开始用 ``QTimer``（50ms 心跳）在主线程倒计时，到点后提交任务。
 
 状态机（每个转换点都明确，避免「成功后又发一次请求」或「停止后仍在跑」）：
 - ``WAITING`` → ``RUNNING``：``start()`` 提交任务，工作线程开始循环；
@@ -25,6 +25,12 @@
 ``start()`` 重启即开启新一轮）；**成功即停**与重复次数无关。计数是累计值，重启
 **不归零**（继续计数），``attempts_base`` 记录本轮起点总请求数；若要从头开始，
 调用方应先 ``remove()`` 再 ``add_task()``。
+
+任务键约定：所有任务表 / 定时器 / 信号一律以 ``GrabTask.task_id`` 为键（同一课程
+可建多个任务）；``get_task`` 在 ``task_id`` 未命中时回退按 ``teaching_class_id``
+返回该课程的第一个任务，兼容仍以课程号查询的调用方。``set_task_params`` 更新
+``begin_time`` 后，若任务正在倒计时则立即按新时间重排（未来→重新倒计时，
+已到/已过→立即开抢）。
 """
 from __future__ import annotations
 
@@ -136,6 +142,9 @@ class GrabTask:
     """一个抢课任务：课程参数 + 调度参数 + 运行时状态。"""
 
     teaching_class_id: str
+    #: 任务唯一键（同一课程可创建多个任务）。未显式指定时由 ``__post_init__``
+    #: 回退为 ``teaching_class_id``，兼容旧数据与单任务场景。
+    task_id: str = ""
     course_name: str = ""
     course_number: str = ""
     course_kind: str = ""
@@ -163,6 +172,11 @@ class GrabTask:
     #: 余量检测次数（每次真正发起余量查询 +1；开始时的无条件首抢不计）
     seat_checks: int = 0
     last_msg: str = ""
+
+    def __post_init__(self):
+        # 任务唯一键回退：未指定 task_id 时用 teaching_class_id（旧数据 / 单任务）
+        if not self.task_id:
+            self.task_id = self.teaching_class_id
 
     @property
     def total_requests(self) -> int:
@@ -192,6 +206,7 @@ class GrabTask:
         if not tid:
             return None
         task = cls(teaching_class_id=str(tid))
+        task.task_id = _as_str(data.get("task_id"), "") or task.task_id
         task.course_name = _as_str(data.get("course_name"), "")
         task.course_number = _as_str(data.get("course_number"), "")
         task.course_kind = _as_str(data.get("course_kind"), "")
@@ -282,11 +297,11 @@ class _RateLimiter:
 class TaskScheduler(QObject):
     """抢课调度器：管理任务表、并发池、令牌桶、定时开始与停止。"""
 
-    taskStateChanged = Signal(str, str)  # (teaching_class_id, state)
-    taskProgress = Signal(str, int, int)  # (teaching_class_id, attempts, repeat)
-    taskSeatCheck = Signal(str, int)  # (teaching_class_id, seat_checks)
-    taskMessage = Signal(str, str)  # (teaching_class_id, msg)
-    taskFinished = Signal(str, bool, str)  # (teaching_class_id, ok, msg)
+    taskStateChanged = Signal(str, str)  # (task_id, state)
+    taskProgress = Signal(str, int, int)  # (task_id, attempts, repeat)
+    taskSeatCheck = Signal(str, int)  # (task_id, seat_checks)
+    taskMessage = Signal(str, str)  # (task_id, msg)
+    taskFinished = Signal(str, bool, str)  # (task_id, ok, msg)
 
     def __init__(
             self,
@@ -314,6 +329,8 @@ class TaskScheduler(QObject):
         self._submitted: Dict[str, bool] = {}
         self._timers: Dict[str, QTimer] = {}
         self._countdown_targets: Dict[str, datetime] = {}
+        #: 每个任务上次已通知/记录的整秒数（50ms 心跳下避免重复刷屏）
+        self._countdown_last_seconds: Dict[str, int] = {}
         self._lock = threading.Lock()
         self._shutdown = False
 
@@ -382,7 +399,7 @@ class TaskScheduler(QObject):
         """
         if not isinstance(task, GrabTask):
             return False
-        tid = task.teaching_class_id
+        tid = task.task_id
         with self._lock:
             if tid in self._tasks:
                 return False
@@ -399,32 +416,44 @@ class TaskScheduler(QObject):
         self.taskStateChanged.emit(tid, task.state)
         return True
 
-    def get_task(self, teaching_class_id) -> Optional[GrabTask]:
+    def get_task(self, task_id) -> Optional[GrabTask]:
+        """按任务唯一键取任务。
+
+        兼容回退：``task_id`` 未命中时，按 ``teaching_class_id`` 返回该课程的
+        第一个任务（供仍以 teaching_class_id 查询的调用方/测试使用）。
+        """
         with self._lock:
-            return self._tasks.get(teaching_class_id)
+            task = self._tasks.get(task_id)
+            if task is not None:
+                return task
+            for candidate in self._tasks.values():
+                if candidate.teaching_class_id == task_id:
+                    return candidate
+            return None
 
     def tasks(self) -> list:
         with self._lock:
             return list(self._tasks.values())
 
-    def remove(self, teaching_class_id) -> bool:
+    def remove(self, task_id) -> bool:
         """停止并移除任务；不存在返回 False。"""
-        task = self.get_task(teaching_class_id)
+        task = self.get_task(task_id)
         if task is None:
             return False
-        self.stop(teaching_class_id)
+        key = task.task_id
+        self.stop(key)
         with self._lock:
-            self._tasks.pop(teaching_class_id, None)
-            self._stop_events.pop(teaching_class_id, None)
-            self._submitted.pop(teaching_class_id, None)
-        self._cancel_timer(teaching_class_id)
+            self._tasks.pop(key, None)
+            self._stop_events.pop(key, None)
+            self._submitted.pop(key, None)
+        self._cancel_timer(key)
         return True
 
     # ------------------------------------------------------------------
     # 启动 / 停止
     # ------------------------------------------------------------------
 
-    def start(self, teaching_class_id) -> bool:
+    def start(self, task_id) -> bool:
         """启动任务（支持从终态重启：停止后继续 / 失败后重开）。
 
         边界：
@@ -443,13 +472,14 @@ class TaskScheduler(QObject):
 
         返回：``True`` = 已启动/已安排/已判定结束；``False`` = 无法启动。
         """
-        task = self.get_task(teaching_class_id)
+        task = self.get_task(task_id)
         if task is None:
             return False
+        key = task.task_id
         with self._lock:
             state = task.state
             restarted = False
-            if state == TaskState.RUNNING or self._submitted.get(teaching_class_id):
+            if state == TaskState.RUNNING or self._submitted.get(key):
                 return False
             if state == TaskState.SUCCESS:
                 blocked_by_success = True
@@ -458,19 +488,19 @@ class TaskScheduler(QObject):
                 restarted = state in (TaskState.STOPPED, TaskState.FAILED)
                 if restarted:
                     # 终态重启：清空停止标志，否则新一轮会立刻退出
-                    event = self._stop_events.get(teaching_class_id)
+                    event = self._stop_events.get(key)
                     if event is not None:
                         event.clear()
                     task.attempts_base = task.total_requests
                     task.state = TaskState.WAITING
                 # 用户意图：开始/继续 → 希望运行（与运行时 state 分离，供持久化）
                 task.want_running = True
-                self._submitted[teaching_class_id] = True
+                self._submitted[key] = True
         if blocked_by_success:
-            self.taskMessage.emit(teaching_class_id, "任务已成功，无需再抢")
+            self.taskMessage.emit(key, "任务已成功，无需再抢")
             return False
         if restarted:
-            self.taskStateChanged.emit(teaching_class_id, TaskState.WAITING)
+            self.taskStateChanged.emit(key, TaskState.WAITING)
         return self._dispatch(task)
 
     def _dispatch(self, task: GrabTask) -> bool:
@@ -512,15 +542,16 @@ class TaskScheduler(QObject):
                 started += 1
         return started
 
-    def stop(self, teaching_class_id) -> bool:
+    def stop(self, task_id) -> bool:
         """置停止标志；任务在下次尝试前检查并退出（不强杀线程）。"""
-        task = self.get_task(teaching_class_id)
+        task = self.get_task(task_id)
         if task is None:
             return False
-        event = self._stop_events.get(teaching_class_id)
+        key = task.task_id
+        event = self._stop_events.get(key)
         if event is not None:
             event.set()
-        self._cancel_timer(teaching_class_id)
+        self._cancel_timer(key)
         with self._lock:
             waiting = task.state == TaskState.WAITING
             # 用户意图：停止 → 不希望运行（即时持久化，worker 是否已到 STOPPED
@@ -530,7 +561,7 @@ class TaskScheduler(QObject):
             # 尚未提交（倒计时中）：直接置 STOPPED
             logger.info(
                 "任务停止: tid=%s 累计尝试=%d 原因=倒计时中收到停止信号",
-                teaching_class_id, task.attempts,
+                key, task.attempts,
             )
             self._finish(task, TaskState.STOPPED, False, "已停止")
         return True
@@ -543,7 +574,7 @@ class TaskScheduler(QObject):
     # 即时生效的参数更新（供 UI 直接调用，无需重新点「开始」）
     # ------------------------------------------------------------------
 
-    def set_timed_start(self, teaching_class_id, enabled: bool) -> bool:
+    def set_timed_start(self, task_id, enabled: bool) -> bool:
         """即时切换「定时开始」开关（UI 开关切换后无需重新点「开始」）。
 
         ``enabled=True``：
@@ -561,55 +592,56 @@ class TaskScheduler(QObject):
 
         全程持 ``self._lock`` 读写状态，且复用 ``_submitted`` 保证不重复提交。
         """
-        task = self.get_task(teaching_class_id)
+        task = self.get_task(task_id)
         if task is None:
             return False
+        key = task.task_id
         enabled = bool(enabled)
         with self._lock:
             task.use_timed_start = enabled
             state = task.state
-            submitted = bool(self._submitted.get(teaching_class_id))
+            submitted = bool(self._submitted.get(key))
             counting_down = (
                     state == TaskState.WAITING
                     and submitted
-                    and teaching_class_id in self._timers
+                    and key in self._timers
             )
 
         if not enabled:
             if counting_down:
                 with self._lock:
-                    self._submitted[teaching_class_id] = False
-                self._cancel_timer(teaching_class_id)
-                self.taskMessage.emit(teaching_class_id, "已取消定时，等待手动开始")
+                    self._submitted[key] = False
+                self._cancel_timer(key)
+                self.taskMessage.emit(key, "已取消定时，等待手动开始")
             return True
 
         if state == TaskState.RUNNING:
             self.taskMessage.emit(
-                teaching_class_id, "任务运行中，定时设置已保存，下次启动生效"
+                key, "任务运行中，定时设置已保存，下次启动生效"
             )
             return True
         if state == TaskState.SUCCESS:
-            self.taskMessage.emit(teaching_class_id, "任务已成功，无需再抢")
+            self.taskMessage.emit(key, "任务已成功，无需再抢")
             return False
 
         begin_dt = self._parse_time(task.begin_time)
         future = begin_dt is not None and time.time() < begin_dt.timestamp()
         if counting_down:
             # 已在倒计时：先撤旧定时器，再按（可能刚更新的）begin_time 重新判定
-            self._cancel_timer(teaching_class_id)
+            self._cancel_timer(key)
             if future:
-                self._announce_countdown(teaching_class_id, begin_dt)
+                self._announce_countdown(key, begin_dt)
             return self._dispatch(task)
         if future:
-            self._announce_countdown(teaching_class_id, begin_dt)
-        return self.start(teaching_class_id)
+            self._announce_countdown(key, begin_dt)
+        return self.start(key)
 
     # 允许 set_task_params 即时更新的字段
     _UPDATABLE_PARAMS = (
         "delay_min", "delay_max", "repeat", "use_timed_start", "begin_time",
     )
 
-    def set_task_params(self, teaching_class_id, **params) -> bool:
+    def set_task_params(self, task_id, **params) -> bool:
         """即时更新任务参数（运行中/等待中都可调，下一次尝试即生效）。
 
         支持：``delay_min`` / ``delay_max`` / ``repeat`` / ``use_timed_start`` /
@@ -618,8 +650,10 @@ class TaskScheduler(QObject):
 
         注意：``use_timed_start`` 这里只写值；若需要「开关即时生效」的调度语义
         （进入/取消倒计时），请调用 :meth:`set_timed_start`。
+        ``begin_time`` 改动后，若任务正处于倒计时（尚未提交），会立即按新时间
+        重新排定（未来 → 重新倒计时；已到/已过 → 立即提交开抢）。
         """
-        task = self.get_task(teaching_class_id)
+        task = self.get_task(task_id)
         if task is None:
             return False
         with self._lock:
@@ -632,7 +666,27 @@ class TaskScheduler(QObject):
                 setattr(task, key, value)
             if task.delay_min > task.delay_max:
                 task.delay_min, task.delay_max = task.delay_max, task.delay_min
+        if "begin_time" in params:
+            self._reschedule_if_counting_down(task)
         return True
+
+    def _reschedule_if_counting_down(self, task: GrabTask) -> None:
+        """begin_time 变更后：若任务正在倒计时（尚未提交）则按新时间重排。
+
+        - 未来 → ``_dispatch`` 重新进入倒计时；
+        - 已到/已过 → ``_dispatch`` 立即提交开抢。
+        未在倒计时（未开始 / 运行中 / 已终态）时不做任何调度动作。
+        """
+        key = task.task_id
+        with self._lock:
+            counting_down = (
+                    task.state == TaskState.WAITING
+                    and bool(self._submitted.get(key))
+                    and key in self._timers
+            )
+        if counting_down and task.use_timed_start:
+            self._cancel_timer(key)
+            self._dispatch(task)
 
     @staticmethod
     def _coerce_param(key: str, value):
@@ -666,18 +720,18 @@ class TaskScheduler(QObject):
         self._pool.shutdown(wait=False)
 
     # ------------------------------------------------------------------
-    # 定时开始（QTimer 1s 心跳）
+    # 定时开始（QTimer 50ms 心跳）
     # ------------------------------------------------------------------
 
     def _start_countdown(self, task: GrabTask, begin_dt: datetime):
-        tid = task.teaching_class_id
+        tid = task.task_id
         if QCoreApplication.instance() is None:
             # 无事件循环（纯测试/无 Qt 宿主）：退化为立即开始
             self._submit(task)
             return
         self._cancel_timer(tid)
         timer = QTimer(self)
-        timer.setInterval(1000)
+        timer.setInterval(50)
         timer.timeout.connect(lambda: self._on_countdown_tick(tid))
         with self._lock:
             self._timers[tid] = timer
@@ -707,6 +761,12 @@ class TaskScheduler(QObject):
         if remaining <= 0:
             logger.info("倒计时结束，立即提交开抢: tid=%s", tid)
             self._cancel_timer(tid)
+            # 到点后（提交）→ 真正发出第一次请求之间，可能依次出现这些延时：
+            #   [延时1] _submit 线程池排队（3 个 worker 全忙时）
+            #   [延时2] _do_attempt 全局令牌桶 min_interval（默认 0.35s）
+            #   [延时3] 首次跳过余量检测；之后的尝试才有余量检测 + 0.5~1.0s 随机等
+            #   [延时4] 入队后 poll_result 轮询间隔 1.0s（最多 10 次）
+            #   [延时5] 两次尝试之间 delay_min~delay_max（默认 1~2s）/ QoS 退避
             self._submit(task)
             return
         # 倒计时期间批次结束
@@ -716,11 +776,14 @@ class TaskScheduler(QObject):
             self._cancel_timer(tid)
             self._finish(task, TaskState.FAILED, False, "该批次已结束")
             return
-        # 节流：只在里程碑秒数记一条，避免每秒刷屏
+        # 节流：50ms 心跳下同一整秒会 tick 多次，仅在整秒变化时记录/通知，
+        # 避免日志与 UI 信号刷屏（里程碑秒数也因此只记一条）。
         seconds_left = int(remaining)
-        if seconds_left in _COUNTDOWN_LOG_MILESTONES:
-            logger.info("倒计时: tid=%s 剩余=%ds", tid, seconds_left)
-        self.taskMessage.emit(tid, f"倒计时 {seconds_left}s")
+        if self._countdown_last_seconds.get(tid) != seconds_left:
+            self._countdown_last_seconds[tid] = seconds_left
+            if seconds_left in _COUNTDOWN_LOG_MILESTONES:
+                logger.info("倒计时: tid=%s 剩余=%ds", tid, seconds_left)
+            self.taskMessage.emit(tid, f"倒计时 {seconds_left}s")
 
     def _announce_countdown(self, tid: str, begin_dt: datetime):
         """进入倒计时前发一条中文提示（UI 直接展示）。"""
@@ -731,6 +794,7 @@ class TaskScheduler(QObject):
         with self._lock:
             timer = self._timers.pop(tid, None)
             self._countdown_targets.pop(tid, None)
+            self._countdown_last_seconds.pop(tid, None)
         if timer is not None:
             timer.stop()
             timer.deleteLater()
@@ -742,6 +806,8 @@ class TaskScheduler(QObject):
     def _submit(self, task: GrabTask):
         if self._shutdown:
             return
+        # [延时1] 插件自有线程池排队：max_workers（默认 3）全忙时，任务在此等待
+        # 空闲线程，等待时间不确定。
         self._pool.submit(self._run_task, task)
 
     def _run_task(self, task: GrabTask):
@@ -751,12 +817,12 @@ class TaskScheduler(QObject):
             task.last_msg = f"任务异常: {e}"
             logger.exception(
                 "任务未捕获异常: tid=%s 累计尝试=%d 异常=%s",
-                task.teaching_class_id, task.attempts, e,
+                task.task_id, task.attempts, e,
             )
             self._finish(task, TaskState.FAILED, False, task.last_msg)
 
     def _run_task_inner(self, task: GrabTask):
-        tid = task.teaching_class_id
+        tid = task.task_id
         self._set_state(task, TaskState.RUNNING)
         logger.info(
             "任务启动: tid=%s 课程=%s 课程类型=%s 教学班类型=%s 批次码=%s "
@@ -831,6 +897,9 @@ class TaskScheduler(QObject):
                 return
 
             # wait / retry / qos → 决定间隔
+            # [延时5] 两次尝试之间的间隔：正常/无余量为 delay_min~delay_max
+            # （默认 1~2s）；QoS 为指数退避 qos_backoff_base×2^n（上限 qos_backoff_max，
+            # 默认 3s→15s）再加 0~30% 抖动。以下三处 _sleep_interruptible 即延时点。
             if outcome == "wait":
                 # 先到先得：当前无剩余名额。未发请求、**不计尝试次数**，
                 # 延迟后继续检测（不受 repeat 限制，直到出现余量或用户停止）。
@@ -875,9 +944,10 @@ class TaskScheduler(QObject):
         ``skip_seat_check=True`` 时跳过余量检测直接发请求 —— 用于任务开始的
         第一次无条件申请（抽课报名靠它完成；抢课课程也借此立即抢一次）。
         """
-        tid = task.teaching_class_id
+        tid = task.task_id
         attempt_no = task.attempts + 1
-        # 全局令牌桶限速
+        # [延时2] 全局令牌桶限速：距上一次任意请求不足 min_interval（默认 0.35s）
+        # 时在此阻塞，保证请求节奏不超速。
         waited = self._rate_limiter.acquire()
         logger.debug(
             "限速等待: tid=%s 第%d次尝试 等待=%.3fs", tid, attempt_no, waited,
@@ -902,7 +972,8 @@ class TaskScheduler(QObject):
                 self.taskMessage.emit(tid, task.last_msg)
                 return "wait", task.last_msg
             if seats is not None:
-                # 发现余量：随机等待 0.5~1.0s 再抢（不用统一延迟数值）
+                # [延时3] 发现余量：随机等待 0.5~1.0s 再抢（不用统一延迟数值），
+                # 避免固定请求节奏被识别。
                 delay = random.uniform(SEAT_FOUND_DELAY_MIN, SEAT_FOUND_DELAY_MAX)
                 logger.debug(
                     "发现余量=%d，随机等待 %.2fs 后抢课: tid=%s 第%d次尝试",
@@ -982,6 +1053,8 @@ class TaskScheduler(QObject):
             # volunteer.do 返回 code="1" 只表示已入队，需轮询真实结果
             logger.debug("已入队，开始轮询: tid=%s 第%d次尝试", tid, attempt_no)
             try:
+                # [延时4] 轮询 studentstatus.do：code="0"（处理中）时每 interval
+                # （默认 1.0s）轮询一次，最多 max_attempts（默认 10）次 → 最长约 10s。
                 poll = self._client.poll_result(teaching_class_id=task.teaching_class_id)
             except Exception as e:
                 task.last_msg = f"轮询异常: {e}"
@@ -1088,7 +1161,7 @@ class TaskScheduler(QObject):
     def _set_state(self, task: GrabTask, new_state: str):
         with self._lock:
             task.state = new_state
-        self.taskStateChanged.emit(task.teaching_class_id, new_state)
+        self.taskStateChanged.emit(task.task_id, new_state)
 
     def _finish(self, task: GrabTask, state: str, ok: bool, msg: str):
         """置终态并通知；幂等（已终态则忽略，避免重复通知）。"""
@@ -1096,18 +1169,18 @@ class TaskScheduler(QObject):
             if task.state in (TaskState.SUCCESS, TaskState.FAILED, TaskState.STOPPED):
                 logger.debug(
                     "终态已存在，忽略重复通知: tid=%s 当前=%s 忽略=%s msg=%s",
-                    task.teaching_class_id, task.state, state, msg,
+                    task.task_id, task.state, state, msg,
                 )
                 return
             task.state = state
             task.last_msg = msg
-            self._submitted[task.teaching_class_id] = False
+            self._submitted[task.task_id] = False
         logger.debug(
             "置终态: tid=%s state=%s ok=%s 累计尝试=%d msg=%s",
-            task.teaching_class_id, state, ok, task.attempts, msg,
+            task.task_id, state, ok, task.attempts, msg,
         )
-        self.taskStateChanged.emit(task.teaching_class_id, state)
-        self.taskFinished.emit(task.teaching_class_id, ok, msg)
+        self.taskStateChanged.emit(task.task_id, state)
+        self.taskFinished.emit(task.task_id, ok, msg)
 
     def _is_stopped(self, tid: str) -> bool:
         event = self._stop_events.get(tid)

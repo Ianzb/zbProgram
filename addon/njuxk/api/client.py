@@ -613,6 +613,7 @@ class XkClient:
             data = self._post(STUDENT_STATUS, data=form, timeout=10)
             code = str(data.get("code", ""))
             if code == "0":
+                # [延时4] 结果处理中：轮询间隔（默认 1.0s），最多 max_attempts 次
                 time.sleep(interval)
                 continue
             # 服务端可能返回 "msg": null（键存在值为 null），get 默认值不生效，

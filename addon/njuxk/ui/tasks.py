@@ -5,9 +5,16 @@
   ``setCountdownSignal``）回主线程，工作线程严禁直接操作 QWidget；
 - 本模块可在**无 zbProgram 宿主**的测试环境运行：``setting`` 经构造参数注入，
   默认 None 时不持久化（测试传 stub setting 验证写回）；
-- 参数改动（延迟区间/重复次数）实时写回 ``state.save_scheduler_config``
-  （全局默认调度配置），并发 ``paramsChanged`` 供装配层即时同步给调度器
-  （``scheduler.set_task_params``）；非法输入（负数/超大/非数字）被校验拦截并回退旧值；
+- 参数改动（延迟区间/重复次数）只发 ``paramsChanged`` 供装配层即时同步给
+  **当前任务**的调度器（``scheduler.set_task_params``）并随任务记录落盘；非法输入
+  （负数/超大/非数字）被校验拦截并回退旧值。任务级参数**不写回**全局默认配置，
+  与设置页「新建任务默认值」相互隔离（新建任务只读设置页的值）；
+- **开始时间可编辑**：``beginTimeEdit``（fluent ``CalendarPicker`` + ``TimeEdit``
+  组合的 ``_DateTimePicker``）默认取平台批次开始时间，
+  用户可自定义；严格校验格式 ``yyyy-MM-dd HH:mm:ss``、不早于当前、不晚于批次结束，
+  非法输入回退旧值；合法改动经 ``paramsChanged``（``begin_time``）即时同步给调度器；
+- **同一课程可多任务**：任务唯一键为 ``task_id``（装配层生成），``teaching_class_id``
+  仅标识课程；``TaskCard``/``TaskPage`` 均以 ``task_id`` 为键，重复点「加入抢课」即新增；
 - 「定时开始」开关切换发 ``timedStartToggled``，由装配层直连
   ``scheduler.set_timed_start``，**切换即生效**（开→进入倒计时或立即开抢；
   关→取消倒计时回到等待中），无需重新点「开始」；
@@ -21,12 +28,13 @@ RangeValidator / OptionsValidator 等），按「换用可用组件」规则改�
 """
 from __future__ import annotations
 
-from qtpy.QtCore import Qt, Signal
+from qtpy.QtCore import QDateTime, Qt, Signal
 from qtpy.QtGui import QDoubleValidator, QIntValidator
 from qtpy.QtWidgets import QFrame, QHBoxLayout, QVBoxLayout, QWidget
 
 from qfluentwidgets import (
     BodyLabel,
+    CalendarPicker,
     FluentIcon as FIF,
     InfoBar,
     InfoBarIcon,
@@ -35,6 +43,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SmoothScrollArea,
+    TimeEdit,
     ToolButton,
 )
 
@@ -48,16 +57,89 @@ from .layout import SPACING, apply_card_margins, apply_page_margins
 from .text_select import make_selectable
 
 
+class _DateTimePicker(QWidget):
+    """Fluent 日期时间选择器：``CalendarPicker``（日期）+ ``TimeEdit``（时间）。
+
+    qfluentwidgets 的 ``DateTimeEdit`` 只是套了样式的 ``QDateTimeEdit``，
+    ``setCalendarPopup(True)`` 弹出的是 Qt 原生 ``QCalendarWidget``（未套 fluent
+    样式，在插件主题下显示错乱）。这里改用 fluent 组件库自带的
+    ``CalendarPicker``（点击弹出 fluent ``CalendarView``）与 ``TimeEdit`` 组合，
+    对外暴露与 ``QDateTimeEdit`` 相近的 ``text`` / ``dateTime`` /
+    ``setDateTime`` / ``setMaximumDateTime`` / ``maximumDateTime`` 接口及
+    ``dateTimeChanged`` 信号，便于 ``TaskCard`` 无感替换。
+    """
+
+    dateTimeChanged = Signal(QDateTime)
+
+    _FORMAT = "yyyy-MM-dd HH:mm:ss"
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self._max = QDateTime.fromString("9999-12-31 23:59:59", self._FORMAT)
+        self._suppress = False
+
+        self.datePicker = CalendarPicker(self)
+        self.datePicker.setDateFormat("yyyy-MM-dd")
+        self.timeEdit = TimeEdit(self)
+        self.timeEdit.setDisplayFormat("HH:mm:ss")
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self.datePicker)
+        layout.addWidget(self.timeEdit)
+
+        self.datePicker.dateChanged.connect(self._on_changed)
+        self.timeEdit.timeChanged.connect(self._on_changed)
+
+        now = QDateTime.currentDateTime()
+        self._suppress = True
+        try:
+            self.datePicker.setDate(now.date())
+            self.timeEdit.setTime(now.time())
+        finally:
+            self._suppress = False
+
+    def _current(self) -> QDateTime:
+        return QDateTime(self.datePicker.getDate(), self.timeEdit.time())
+
+    def _on_changed(self, *_args):
+        if self._suppress:
+            return
+        self.dateTimeChanged.emit(self._current())
+
+    def text(self) -> str:
+        return self._current().toString(self._FORMAT)
+
+    def dateTime(self) -> QDateTime:
+        return self._current()
+
+    def setDateTime(self, dt: QDateTime):
+        dt = QDateTime(dt)
+        self._suppress = True
+        try:
+            self.datePicker.setDate(dt.date())
+            self.timeEdit.setTime(dt.time())
+        finally:
+            self._suppress = False
+
+    def setMaximumDateTime(self, dt: QDateTime):
+        self._max = QDateTime(dt)
+
+    def maximumDateTime(self) -> QDateTime:
+        return self._max
+
+
 class TaskCard(zbw.CardWidget):
     """单任务卡片：标题 / 状态 / 进度 / 参数区 / 控制按钮。
 
     信号：
-        taskStartRequested(str) —— 点击「开始/继续」，参数为 teaching_class_id
+        taskStartRequested(str) —— 点击「开始/继续」，参数为 task_id
         taskStopRequested(str)  —— 点击「停止」
         taskRemoved(str)        —— 点击「移除」
-        timedStartToggled(str, bool) —— 「定时开始」开关切换（teaching_class_id, 是否启用），
+        timedStartToggled(str, bool) —— 「定时开始」开关切换（task_id, 是否启用），
             由装配层直连 ``scheduler.set_timed_start``，切换即生效（不经过 start()）
-        paramsChanged(str, dict) —— 参数（延迟区间/重复次数）改动，
+        paramsChanged(str, dict) —— 参数（延迟区间/重复次数/开始时间）改动，
             由装配层直连 ``scheduler.set_task_params``，下一次尝试即生效
         setStatusSignal(str)    —— 线程安全更新状态文本
         setProgressSignal(int, int) —— 线程安全更新进度 (done, total)；total<=0 表示不限
@@ -76,15 +158,23 @@ class TaskCard(zbw.CardWidget):
     setCountdownSignal = Signal(str)
     setFinishedSignal = Signal(bool, str)
 
-    def __init__(self, course, setting=None, parent=None):
+    def __init__(self, course, setting=None, parent=None, task_id=None):
         super().__init__(parent)
         self.course = course
+        #: 任务唯一键（同一课程可建多个任务）；未指定时回退 teaching_class_id
+        self.task_id = task_id or course.teaching_class_id
         self.teaching_class_id = course.teaching_class_id
         self._setting = setting
         self._status = "等待中"
         self._done = 0
         self._total = 0
         self._begin_time = ""
+        #: 批次结束时间（QDateTime）；用于「开始时间不得晚于批次结束」的严格校验
+        self._end_dt = None
+        #: 上次校验通过的开始时间（用户输入非法时回退到它）
+        self._begin_dt = QDateTime.currentDateTime()
+        #: 程序化设置开始时间时抑制 dateTimeChanged 回调（避免误判非法 + 回退）
+        self._suppress_begin_edit = False
         # 是否曾进入终态（停止/失败）：决定「开始」按钮文案是「开始」还是「继续」
         self._stopped_before = False
 
@@ -126,8 +216,10 @@ class TaskCard(zbw.CardWidget):
         # 2026-08-31 需求默认 True）：此时 _connect_signals 尚未执行，
         # 不会误发 timedStartToggled 信号。
         self.timerSwitch.setChecked(getattr(self, "_initial_timed", True))
-        self.beginTimeLabel = make_selectable(BodyLabel("批次开始：--", self))
-        self.beginTimeLabel.setTextColor("#606060", "#d2d2d2")
+        # 开始时间：fluent 日期时间选择器（默认平台批次开始时间，可自定义）。
+        # 严格校验：格式固定 yyyy-MM-dd HH:mm:ss；不早于当前、不晚于批次结束。
+        self.beginTimeEdit = _DateTimePicker(self)
+        self.beginTimeEdit.setToolTip("定时开始时间（不早于当前，且不晚于批次结束）")
         # 两种请求数量分别标注：抢课请求（volunteer）+ 余量检测。所有任务统一走
         # 抢课逻辑（开始先无条件申请一次，之后每轮查余量），因此恒显示
         self._seat_checks = 0
@@ -163,11 +255,13 @@ class TaskCard(zbw.CardWidget):
         row2.addWidget(self.statusLabel, 1)
         row2.addWidget(self.progressLabel)
 
-        # 第三行：定时开始开关 + 批次开始时间
+        # 第三行：定时开始开关 + 批次开始时间（可编辑）
         row3 = QHBoxLayout()
         row3.addWidget(self.timerLabel)
         row3.addWidget(self.timerSwitch)
-        row3.addWidget(self.beginTimeLabel, 1)
+        row3.addWidget(make_selectable(BodyLabel("批次开始：", self)))
+        row3.addWidget(self.beginTimeEdit)
+        row3.addStretch(1)
         row3.addWidget(self.requestStatsLabel)
 
         # 第四行：随机延迟区间 + 重复次数（参数说明文字同样可选中复制）
@@ -194,13 +288,13 @@ class TaskCard(zbw.CardWidget):
 
     def _connect_signals(self):
         self.startButton.clicked.connect(
-            lambda: self.taskStartRequested.emit(self.teaching_class_id)
+            lambda: self.taskStartRequested.emit(self.task_id)
         )
         self.stopButton.clicked.connect(
-            lambda: self.taskStopRequested.emit(self.teaching_class_id)
+            lambda: self.taskStopRequested.emit(self.task_id)
         )
         self.removeButton.clicked.connect(
-            lambda: self.taskRemoved.emit(self.teaching_class_id)
+            lambda: self.taskRemoved.emit(self.task_id)
         )
         self.setStatusSignal.connect(self._on_status)
         self.setProgressSignal.connect(self._on_progress)
@@ -210,10 +304,12 @@ class TaskCard(zbw.CardWidget):
         self.delayMinEdit.editingFinished.connect(self._on_delay_min_edited)
         self.delayMaxEdit.editingFinished.connect(self._on_delay_max_edited)
         self.repeatEdit.editingFinished.connect(self._on_repeat_edited)
+        # 开始时间：用户改动即严格校验，通过后即时同步给调度器并持久化
+        self.beginTimeEdit.dateTimeChanged.connect(self._on_begin_time_edited)
         # 定时开始开关：切换即发信号（装配层直连 scheduler.set_timed_start）
         self.timerSwitch.checkedChanged.connect(
             lambda checked: self.timedStartToggled.emit(
-                self.teaching_class_id, bool(checked)
+                self.task_id, bool(checked)
             )
         )
 
@@ -318,12 +414,7 @@ class TaskCard(zbw.CardWidget):
         self.stopButton.setEnabled(False)
 
     def _on_countdown(self, seconds_text: str):
-        if self._begin_time:
-            self.beginTimeLabel.setText(
-                f"批次开始：{self._begin_time}（倒计时 {seconds_text}s）"
-            )
-        else:
-            self.beginTimeLabel.setText(f"倒计时 {seconds_text}s")
+        # 开始时间由 beginTimeEdit 单独展示，倒计时只更新状态文本
         if self._status in ("等待中",) or self._status.startswith("倒计时"):
             self._status = f"倒计时 {seconds_text}s"
             self.statusLabel.setText(self._status)
@@ -388,19 +479,17 @@ class TaskCard(zbw.CardWidget):
         self._persist_config()
 
     def _persist_config(self):
-        """参数改动：即时同步给调度器 + 写回全局默认调度配置。
+        """参数改动：只即时同步给**当前任务**，不写回全局默认调度配置。
 
         ``paramsChanged`` 由装配层直连 ``scheduler.set_task_params``，使改动在
-        **下一次尝试**即生效（不必重新点「开始」）；无 setting 时只发信号不落盘。
+        **下一次尝试**即生效（不必重新点「开始」），并随任务记录落盘（装配层
+        ``_on_task_params_changed`` → ``_persist_tasks``）。
+
+        刻意**不**调用 ``state.save_scheduler_config``：任务级参数与设置页的
+        「新建任务默认值」相互隔离——修改某个任务的延迟/重复次数，不应影响
+        之后新建任务读取到的默认值（默认值只由设置页决定）。
         """
-        self.paramsChanged.emit(self.teaching_class_id, {
-            "delay_min": self._delay_min,
-            "delay_max": self._delay_max,
-            "repeat": self._repeat,
-        })
-        if self._setting is None:
-            return
-        state.save_scheduler_config(self._setting, {
+        self.paramsChanged.emit(self.task_id, {
             "delay_min": self._delay_min,
             "delay_max": self._delay_max,
             "repeat": self._repeat,
@@ -436,13 +525,72 @@ class TaskCard(zbw.CardWidget):
             self._delay_min, self._delay_max = self._delay_max, self._delay_min
         self._apply_config_to_edits()
 
-    def set_begin_time(self, begin_time: str):
-        """设置批次开始时间（定时开始显示用）。"""
-        self._begin_time = begin_time or ""
-        if self._begin_time:
-            self.beginTimeLabel.setText(f"批次开始：{self._begin_time}")
-        else:
-            self.beginTimeLabel.setText("批次开始：--")
+    #: 开始时间显示/解析格式（与调度器 _parse_time 一致）
+    _DT_FORMAT = "yyyy-MM-dd HH:mm:ss"
+
+    @staticmethod
+    def _parse_dt(text):
+        """解析 ``yyyy-MM-dd HH:mm:ss``；空/非法返回 None。"""
+        if not text:
+            return None
+        dt = QDateTime.fromString(str(text).strip(), TaskCard._DT_FORMAT)
+        return dt if dt.isValid() else None
+
+    def set_begin_time(self, begin_time: str, end_time: str = ""):
+        """设置开始时间（默认取平台批次开始时间）与批次结束时间（校验上界）。
+
+        程序化设置不触发校验回调（用抑制标志），以便恢复历史任务时能显示
+        已过去的开始时间；用户手动改动才走 :meth:`_on_begin_time_edited` 校验。
+        """
+        self._end_dt = self._parse_dt(end_time)
+        dt = self._parse_dt(begin_time) or QDateTime.currentDateTime()
+        self._suppress_begin_edit = True
+        try:
+            if self._end_dt is not None and self._end_dt >= dt:
+                self.beginTimeEdit.setMaximumDateTime(self._end_dt)
+            else:
+                self.beginTimeEdit.setMaximumDateTime(
+                    QDateTime.fromString("9999-12-31 23:59:59", self._DT_FORMAT)
+                )
+            self.beginTimeEdit.setDateTime(dt)
+        finally:
+            self._suppress_begin_edit = False
+        self._begin_dt = dt
+        self._begin_time = dt.toString(self._DT_FORMAT)
+
+    def _on_begin_time_edited(self, dt):
+        """用户改动开始时间：严格校验（不早于当前、不晚于批次结束）。"""
+        if self._suppress_begin_edit:
+            return
+        if dt < QDateTime.currentDateTime():
+            self._warn_begin_time("开始时间不能早于当前时间")
+            self._revert_begin_time()
+            return
+        if self._end_dt is not None and dt > self._end_dt:
+            self._warn_begin_time("开始时间不能晚于批次结束时间")
+            self._revert_begin_time()
+            return
+        self._begin_dt = dt
+        self._begin_time = dt.toString(self._DT_FORMAT)
+        self.paramsChanged.emit(self.task_id, {"begin_time": self._begin_time})
+
+    def _revert_begin_time(self):
+        self._suppress_begin_edit = True
+        try:
+            self.beginTimeEdit.setDateTime(self._begin_dt)
+        finally:
+            self._suppress_begin_edit = False
+
+    def _warn_begin_time(self, content: str):
+        InfoBar.warning(
+            title="开始时间无效",
+            content=content,
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=3000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=info_parent(self),
+        )
 
     # ------------------------------------------------------------------
     # 只读属性
@@ -464,7 +612,7 @@ class TaskCard(zbw.CardWidget):
 
 
 class TaskPage(QWidget):
-    """任务列表页：滚动区里的 CardGroup 装 TaskCard，wid = teaching_class_id。
+    """任务列表页：滚动区里的 CardGroup 装 TaskCard，wid = task_id。
 
     布局（用户要求「收藏和任务界面的顶栏也要固定」，对齐 ``ui/course.py``）：
     本页**不再**继承 ``zbw.CardGroup``（其整页即列表，清空按钮行会跟着任务卡片
@@ -625,9 +773,15 @@ class TaskPage(QWidget):
     # 任务增删
     # ------------------------------------------------------------------
 
-    def add_task(self, course, begin_time: str = "", config: dict = None) -> TaskCard:
-        """新增任务卡片；同一 teaching_class_id 已存在时提示并返回已有卡片。"""
-        tid = course.teaching_class_id
+    def add_task(self, course, begin_time: str = "", config: dict = None,
+                 task_id: str = None, end_time: str = "") -> TaskCard:
+        """新增任务卡片。
+
+        ``task_id`` 未指定时回退 ``course.teaching_class_id``；同一 task_id 已存在
+        时提示并返回已有卡片。装配层为「同一课程多个任务」显式传入唯一 task_id，
+        即可重复创建（每次点「加入抢课」都是一条独立任务）。
+        """
+        tid = task_id or course.teaching_class_id
         existing = self.getCard(tid)
         if existing is not None:
             InfoBar.warning(
@@ -641,9 +795,9 @@ class TaskPage(QWidget):
                 parent=info_parent(self),
             )
             return existing
-        card = TaskCard(course, setting=self._setting, parent=self)
-        if begin_time:
-            card.set_begin_time(begin_time)
+        card = TaskCard(course, setting=self._setting, parent=self, task_id=tid)
+        # 开始时间默认取平台批次开始时间；end_time 作为「不得晚于」的校验上界
+        card.set_begin_time(begin_time, end_time)
         if config:
             card.apply_config(config)
         card.taskStartRequested.connect(self.taskStartRequested)
@@ -654,18 +808,21 @@ class TaskPage(QWidget):
         self.addCard(card, wid=tid)
         return card
 
-    def remove_task(self, teaching_class_id) -> TaskCard | None:
-        """按 teaching_class_id 移除任务卡片；不存在返回 None。"""
-        card = self.getCard(teaching_class_id)
+    def remove_task(self, task_id) -> TaskCard | None:
+        """按 task_id 移除任务卡片；不存在返回 None。
+
+        ``task_id`` 也接受 ``teaching_class_id``（回退匹配该课程的第一个任务）。
+        """
+        card = self.get_task(task_id)
         if card is not None:
-            self.removeCard(teaching_class_id)
+            self.removeCard(card.task_id)
         return card
 
     def clear_finished(self):
         """移除所有已结束（成功/失败/已停止）的任务卡片。"""
         for card in list(self.getCards()):
             if card.status in ("成功", "失败", "已停止"):
-                self.removeCard(card.teaching_class_id)
+                self.removeCard(card.task_id)
 
     def clear_all(self):
         """移除全部任务卡片（「一键清空」的页面侧动作）。
@@ -713,8 +870,15 @@ class TaskPage(QWidget):
         infoBar.addWidget(self._clear_cancel_btn)
         infoBar.show()
 
-    def get_task(self, teaching_class_id) -> TaskCard | None:
-        return self.getCard(teaching_class_id)
+    def get_task(self, task_id) -> TaskCard | None:
+        """按 task_id 取卡片；未命中时回退按 teaching_class_id 返回第一个任务。"""
+        card = self.getCard(task_id)
+        if card is not None:
+            return card
+        for candidate in self.getCards():
+            if getattr(candidate, "teaching_class_id", None) == task_id:
+                return candidate
+        return None
 
     def _on_card_removed(self, tid: str):
         self.removeCard(tid)
