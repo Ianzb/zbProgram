@@ -20,14 +20,13 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
 AppUpdatesURL={#MyAppURL}
-DefaultDirName=C:\Program Files\{#MyAppProjectName}
+DefaultDirName={autopf}\{#MyAppProjectName}
 ChangesAssociations=yes
 DefaultGroupName={#MyAppName}
 AllowNoIcons=yes
 LicenseFile=..\LICENSE
-; Uncomment the following line to run in non administrative install mode (install for current user only.)
-;PrivilegesRequired=lowest
-PrivilegesRequiredOverridesAllowed=dialog
+; 仅允许安装到 Program Files，不提供"仅为我安装"选项
+PrivilegesRequired=admin
 OutputDir=..\
 OutputBaseFilename={#MyAppProjectName}_{#MyAppVersion}_setup
 SetupIconFile=..\{#MyAppProjectName}\resource\program.ico
