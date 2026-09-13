@@ -150,6 +150,11 @@ class GrabTask:
     # 新建任务默认开启定时开始（2026-08-31 需求）：批次 begin_time 在未来 →
     # 进倒计时；已过 → start() 立即开抢（_dispatch 语义不变）
     use_timed_start: bool = True
+    #: 用户是否希望该任务运行（开始/停止意图）：start() 置 True，stop() 置 False。
+    #: 与运行时 ``state`` 分离——运行中的任务被停止时，worker 可能还没把 state
+    #: 落到 STOPPED，但 ``want_running`` 已即时为 False 并随任务持久化，重启恢复
+    #: 时据此判定「原来停止的不要自动开始」。
+    want_running: bool = True
     state: str = TaskState.WAITING
     #: 抢课请求次数（每次真正发 volunteer +1；首抢也计入）
     attempts: int = 0
@@ -201,6 +206,7 @@ class GrabTask:
             task.delay_min, task.delay_max = task.delay_max, task.delay_min
         task.repeat = _as_int(data.get("repeat"), 100)
         task.use_timed_start = _as_bool(data.get("use_timed_start"), True)
+        task.want_running = _as_bool(data.get("want_running"), True)
         task.attempts = _as_int(data.get("attempts"), 0)
         task.attempts_base = _as_int(data.get("attempts_base"), 0)
         task.seat_checks = _as_int(data.get("seat_checks"), 0)
@@ -385,6 +391,7 @@ class TaskScheduler(QObject):
             self._submitted[tid] = False
         if reset:
             task.state = TaskState.WAITING
+            task.want_running = True
             task.attempts = 0
             task.attempts_base = 0
             task.seat_checks = 0
@@ -456,6 +463,8 @@ class TaskScheduler(QObject):
                         event.clear()
                     task.attempts_base = task.total_requests
                     task.state = TaskState.WAITING
+                # 用户意图：开始/继续 → 希望运行（与运行时 state 分离，供持久化）
+                task.want_running = True
                 self._submitted[teaching_class_id] = True
         if blocked_by_success:
             self.taskMessage.emit(teaching_class_id, "任务已成功，无需再抢")
@@ -514,6 +523,9 @@ class TaskScheduler(QObject):
         self._cancel_timer(teaching_class_id)
         with self._lock:
             waiting = task.state == TaskState.WAITING
+            # 用户意图：停止 → 不希望运行（即时持久化，worker 是否已到 STOPPED
+            # 都不影响「重启后不自动开始」的判定）
+            task.want_running = False
         if waiting:
             # 尚未提交（倒计时中）：直接置 STOPPED
             logger.info(

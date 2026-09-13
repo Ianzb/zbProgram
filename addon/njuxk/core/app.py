@@ -432,10 +432,18 @@ class XkApp(QObject):
                 if task is None:
                     continue
                 tid = task.teaching_class_id
-                resumable = task.state in (TaskState.RUNNING, TaskState.WAITING)
+                # 仅当用户此前希望任务运行（want_running）且运行时状态为运行/等待时
+                # 才自动继续；用户已停止的任务（want_running=False）恢复为已停止，
+                # 绝不自动开始
+                resumable = (
+                        bool(task.want_running)
+                        and task.state in (TaskState.RUNNING, TaskState.WAITING)
+                )
                 if resumable:
                     # 恢复到 WAITING，交给 start() 重新判定倒计时 / 立即开抢
                     task.state = TaskState.WAITING
+                elif task.state in (TaskState.RUNNING, TaskState.WAITING):
+                    task.state = TaskState.STOPPED
                 card = self.task_page.add_task(
                     self._task_record_to_course(record),
                     begin_time=task.begin_time,

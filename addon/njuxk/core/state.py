@@ -1,4 +1,4 @@
-"""本地持久化层（计划 todo 9）：账号、会话、本地收藏、抢课任务、调度配置、选中状态。
+"""本地持久化层
 
 全部经 `AddonSettingProxy` 读写（命名空间 addonSettings/nju-xk/），
 不直接打开 settings.json。收藏完全本地实现，严禁调用任何服务端收藏接口
