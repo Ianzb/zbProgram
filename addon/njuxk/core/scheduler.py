@@ -33,7 +33,7 @@ import random
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any, Dict, Optional
 
@@ -168,6 +168,86 @@ class GrabTask:
         """已在课表（``is_choose=="1"``）视为已完成，不发起请求。"""
         return self.is_choose == "1"
 
+    # ---- 持久化（按账号存 dict 列表，供重启恢复） ----
+
+    def to_dict(self) -> dict:
+        """序列化为可持久化的 dict（全部字段，含运行时计数与状态）。"""
+        return {f.name: getattr(self, f.name) for f in fields(self)}
+
+    @classmethod
+    def from_dict(cls, data) -> Optional["GrabTask"]:
+        """从持久化 dict 还原任务；数据损坏 / 缺 teaching_class_id 返回 ``None``。
+
+        类型宽松校正：字符串字段非字符串时转字符串，数值字段转换失败回退默认，
+        ``state`` 非法时回退 ``WAITING``。老记录缺字段时用数据类默认值补齐。
+        """
+        if not isinstance(data, dict):
+            return None
+        tid = data.get("teaching_class_id")
+        if not tid:
+            return None
+        task = cls(teaching_class_id=str(tid))
+        task.course_name = _as_str(data.get("course_name"), "")
+        task.course_number = _as_str(data.get("course_number"), "")
+        task.course_kind = _as_str(data.get("course_kind"), "")
+        task.teaching_class_type = _as_str(data.get("teaching_class_type"), "")
+        task.batch_code = _as_str(data.get("batch_code"), "")
+        task.is_choose = _as_str(data.get("is_choose"), "0")
+        task.begin_time = _as_str(data.get("begin_time"), "")
+        task.end_time = _as_str(data.get("end_time"), "")
+        task.delay_min = _as_float(data.get("delay_min"), 1.0)
+        task.delay_max = _as_float(data.get("delay_max"), 2.0)
+        if task.delay_min > task.delay_max:
+            task.delay_min, task.delay_max = task.delay_max, task.delay_min
+        task.repeat = _as_int(data.get("repeat"), 100)
+        task.use_timed_start = _as_bool(data.get("use_timed_start"), True)
+        task.attempts = _as_int(data.get("attempts"), 0)
+        task.attempts_base = _as_int(data.get("attempts_base"), 0)
+        task.seat_checks = _as_int(data.get("seat_checks"), 0)
+        task.last_msg = _as_str(data.get("last_msg"), "")
+        state = _as_str(data.get("state"), TaskState.WAITING)
+        if state not in (
+                TaskState.WAITING, TaskState.RUNNING, TaskState.SUCCESS,
+                TaskState.FAILED, TaskState.STOPPED,
+        ):
+            state = TaskState.WAITING
+        task.state = state
+        return task
+
+
+def _as_str(value, default: str = "") -> str:
+    if value is None:
+        return default
+    return value if isinstance(value, str) else str(value)
+
+
+def _as_int(value, default: int) -> int:
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_float(value, default: float) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _as_bool(value, default: bool) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    if isinstance(value, str):
+        text = value.strip().lower()
+        if text in ("1", "true", "yes", "on"):
+            return True
+        if text in ("0", "false", "no", "off"):
+            return False
+    return default
+
 
 class _RateLimiter:
     """简易令牌桶：保证全局请求间隔 ≥ min_interval 秒（参考 xk_quick.py）。"""
@@ -287,8 +367,13 @@ class TaskScheduler(QObject):
     # 任务表管理
     # ------------------------------------------------------------------
 
-    def add_task(self, task: GrabTask) -> bool:
-        """加入任务表；重复 id 返回 False。"""
+    def add_task(self, task: GrabTask, reset: bool = True) -> bool:
+        """加入任务表；重复 id 返回 False。
+
+        ``reset=True``（默认，新建任务）：状态与计数归零后从 ``WAITING`` 开始；
+        ``reset=False``（重启恢复）：保留任务自带的计数 / 状态 / 消息，仅注册
+        停止事件与提交标志，并按现有状态发一次 ``taskStateChanged``。
+        """
         if not isinstance(task, GrabTask):
             return False
         tid = task.teaching_class_id
@@ -298,12 +383,13 @@ class TaskScheduler(QObject):
             self._tasks[tid] = task
             self._stop_events[tid] = threading.Event()
             self._submitted[tid] = False
-        task.state = TaskState.WAITING
-        task.attempts = 0
-        task.attempts_base = 0
-        task.seat_checks = 0
-        task.last_msg = ""
-        self.taskStateChanged.emit(tid, TaskState.WAITING)
+        if reset:
+            task.state = TaskState.WAITING
+            task.attempts = 0
+            task.attempts_base = 0
+            task.seat_checks = 0
+            task.last_msg = ""
+        self.taskStateChanged.emit(tid, task.state)
         return True
 
     def get_task(self, teaching_class_id) -> Optional[GrabTask]:

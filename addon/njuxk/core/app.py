@@ -12,6 +12,11 @@
   ``TaskCard.apply_state`` 同步「开始/继续」与「停止」的可用性与文案；
 - **收藏实时同步**：收藏切换 / 清空收藏 / 清空任务后都调
   ``CoursePage.refresh_favorite_badges()``，使选课页徽标与本地收藏集一致；
+- **账号数据（收藏 / 任务按学号绑定 + 任务持久化）**：登录成功后
+  ``load_account_data`` 写入当前学号并加载该账号的收藏与抢课任务；任务增删 /
+  状态迁移 / 参数改动即时落盘（进度计数节流），重启后 ``_restore_tasks``
+  恢复任务卡片与调度器任务，运行中的任务自动继续；退出登录 / 切号先
+  ``_suspend_tasks`` 按旧账号落盘再清空，账号之间互不影响；
 - **立即报名（单次）**：课程卡「立即报名」→ ``enrollRequested`` → 提交一次
   ``volunteer.do``（会话失效自动重登一次并重试一次），结果经 ``enrollFinished``
   回主线程弹 InfoBar；``self._enrolling`` 防重复点击；
@@ -183,6 +188,10 @@ class XkApp(QObject):
         self._logout_done = False
         self._close_filter = None
         self._about_to_quit_connected = False
+        # 任务持久化：状态变化强制落盘，进度节流落盘；登出/关闭收尾时抑制
+        # 落盘（避免 worker 的 STOPPED 终态覆盖「停止前」的持久化状态）
+        self._suppress_task_persist = False
+        self._last_task_persist = 0.0
         # 全局令牌桶最小请求间隔（秒）：来自设置页（scheduler.min_interval），
         # 无 setting（纯测试）时用出厂默认
         if setting is not None:
@@ -271,8 +280,8 @@ class XkApp(QObject):
         # 5a. 任务页「一键清空」→ 停止并移除全部任务（二次确认在任务页完成）
         self.task_page.clearAllRequested.connect(self._on_clear_all_requested)
         self._clearAllReady.connect(self._on_clear_all_ready)
-        # 5b. 参数/开关即时生效：直连调度器，不经过 start()
-        self.task_page.timedStartToggled.connect(self.scheduler.set_timed_start)
+        # 5b. 参数/开关即时生效：直连调度器，不经过 start()；改动后持久化任务
+        self.task_page.timedStartToggled.connect(self._on_timed_start_toggled)
         self.task_page.paramsChanged.connect(self._on_task_params_changed)
         # 6/7/8/9. 调度器信号 → 任务页 / InfoBar
         self.scheduler.taskStateChanged.connect(self._on_task_state_changed)
@@ -332,7 +341,189 @@ class XkApp(QObject):
                 str(getattr(self.client, "student_code", "") or "")
             )
         self.course_page.load_batches()
+        self.load_account_data()
         self.load_ratings()
+
+    # ------------------------------------------------------------------
+    # 账号数据（收藏 / 抢课任务按学号绑定）
+    # ------------------------------------------------------------------
+
+    def _account_key(self) -> str:
+        """当前登录学号：client.student_code 优先，回退本地保存的账号。"""
+        code = str(getattr(self.client, "student_code", "") or "")
+        if code:
+            return code
+        if self._setting is not None:
+            user, _pwd = state.load_account(self._setting)
+            return user
+        return ""
+
+    def load_account_data(self):
+        """登录成功后加载当前账号的收藏与抢课任务（切号时先保存并清空旧任务）。
+
+        顺序很关键：
+        1. ``_suspend_tasks`` 先按**旧账号**落盘并停止 / 移除旧任务（同账号重登
+           则原样恢复，不丢数据）；
+        2. 写入 ``current_account`` 并把旧全局收藏 / 任务迁移进该账号桶；
+        3. 刷新收藏页 / 课程页收藏徽标；
+        4. 从账号桶恢复任务卡片与调度器任务，之前运行中的任务自动继续。
+        """
+        if self._setting is None:
+            return
+        account = self._account_key()
+        if not account:
+            return
+        self._suspend_tasks()
+        state.set_current_account(self._setting, account)
+        state.migrate_account_data(self._setting, account)
+        try:
+            self.favorites_page.refresh_list()
+        except Exception as e:  # noqa: BLE001 - 刷新失败不影响任务恢复
+            logging.debug("刷新收藏页失败：%s", e)
+        try:
+            self.course_page.refresh_favorite_badges()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新课程页收藏徽标失败：%s", e)
+        self._restore_tasks()
+
+    # ------------------------------------------------------------------
+    # 抢课任务持久化 / 恢复
+    # ------------------------------------------------------------------
+
+    def _persist_tasks(self, force: bool = False):
+        """把调度器任务表序列化写入当前账号桶（节流：默认 2 秒最多一次）。
+
+        ``force=True`` 用于状态迁移 / 增删 / 参数变更 / 关闭前落盘；进度更新走
+        节流路径，避免每次尝试都写盘。
+        """
+        if self._setting is None or self._suppress_task_persist:
+            return
+        now = time.monotonic()
+        if not force and now - self._last_task_persist < 2.0:
+            return
+        self._last_task_persist = now
+        try:
+            records = [t.to_dict() for t in self.scheduler.tasks()]
+            state.save_tasks(self._setting, records)
+        except Exception as e:  # noqa: BLE001 - 落盘失败不影响抢课
+            logging.debug("持久化抢课任务失败：%s", e)
+
+    def _restore_tasks(self):
+        """从当前账号桶恢复任务卡片与调度器任务。
+
+        - 之前处于 ``RUNNING`` / ``WAITING`` 的任务恢复后自动继续（重新走
+          ``scheduler.start``，会按批次时间重新判定倒计时 / 立即开始）；
+        - ``SUCCESS`` / ``FAILED`` / ``STOPPED`` 原样恢复终态与计数，不自动运行。
+        """
+        if self._setting is None:
+            return
+        records = state.list_tasks(self._setting)
+        if not records:
+            return
+        # 恢复期间抑制落盘（add_task/start 会发状态信号触发落盘，会写入不完整
+        # 的任务表），全部恢复完成后再整体落盘一次
+        self._suppress_task_persist = True
+        try:
+            resume = []
+            for record in records:
+                if not isinstance(record, dict):
+                    continue
+                task = GrabTask.from_dict(record)
+                if task is None:
+                    continue
+                tid = task.teaching_class_id
+                resumable = task.state in (TaskState.RUNNING, TaskState.WAITING)
+                if resumable:
+                    # 恢复到 WAITING，交给 start() 重新判定倒计时 / 立即开抢
+                    task.state = TaskState.WAITING
+                card = self.task_page.add_task(
+                    self._task_record_to_course(record),
+                    begin_time=task.begin_time,
+                )
+                if card is None:
+                    continue
+                card.apply_config({
+                    "delay_min": task.delay_min,
+                    "delay_max": task.delay_max,
+                    "repeat": task.repeat,
+                })
+                # 静默设置「定时开始」开关（避免恢复时误发 timedStartToggled：
+                # 此时任务尚未加入调度器）
+                card.timerSwitch.blockSignals(True)
+                card.timerSwitch.setChecked(bool(task.use_timed_start))
+                card.timerSwitch.blockSignals(False)
+                card.set_progress(task.attempts, task.repeat)
+                card.set_seat_check(task.seat_checks)
+                if task.state == TaskState.SUCCESS:
+                    card.set_finished(True, task.last_msg or "选课成功")
+                elif task.state == TaskState.FAILED:
+                    card.set_finished(False, task.last_msg or "已达最大尝试次数")
+                elif task.state == TaskState.STOPPED:
+                    card.set_status("已停止")
+                card.apply_state(task.state)
+                if self.scheduler.add_task(task, reset=False) and resumable:
+                    resume.append(tid)
+            for tid in resume:
+                self.scheduler.start(tid)
+        finally:
+            self._suppress_task_persist = False
+        self.task_page._update_empty_visibility(self.task_page.count())
+        self._persist_tasks(force=True)
+        logging.info("已恢复 %d 个抢课任务（其中 %d 个继续运行）", len(records), len(resume))
+
+    @staticmethod
+    def _task_record_to_course(record) -> models.Course:
+        """任务记录 dict → Course（只取 Course 有的字段，忽略多余键）。"""
+        valid = {f.name for f in fields(models.Course)}
+        return models.Course(**{
+            k: ("" if v is None else str(v))
+            for k, v in record.items()
+            if k in valid
+        })
+
+    def _suspend_tasks(self, clear_cards: bool = True):
+        """按当前账号落盘并停止 / 移除全部任务（登出、切号、恢复前调用）。
+
+        先落盘再停止：``_persist_tasks(force=True)`` 保存「停止前」的状态，随后
+        置 ``_suppress_task_persist``，使 worker 收尾产生的 STOPPED 信号不再覆盖
+        已保存的状态。
+
+        ``clear_cards``：是否顺带清空任务卡片。默认 True（调用方在主线程）；
+        登出 worker 在工作线程调用时必须传 False（QWidget 只能主线程操作），
+        由主线程收尾时清卡片。
+
+        仅当调度器里**确有任务**时才落盘：首次登录 / 启动恢复前调度器为空，
+        若无条件 ``_persist_tasks`` 会把空任务表写进账号桶，抹掉待恢复的记录。
+        """
+        if self.scheduler.tasks():
+            self._persist_tasks(force=True)
+        self._suppress_task_persist = True
+        try:
+            self._remove_all_tasks_blocking()
+            if clear_cards:
+                self.task_page.clear_all()
+        finally:
+            self._suppress_task_persist = False
+
+    def _remove_all_tasks_blocking(self, timeout: float = _CLEAR_ALL_STOP_TIMEOUT):
+        """停止并移除调度器里的全部任务（等工作线程到达终态，避免僵尸 worker）。"""
+        tids = [t.teaching_class_id for t in self.scheduler.tasks()]
+        if not tids:
+            return []
+        tid_set = set(tids)
+        self.scheduler.stop_all()
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            tasks = [
+                t for t in self.scheduler.tasks()
+                if t.teaching_class_id in tid_set
+            ]
+            if all(t.state != TaskState.RUNNING for t in tasks):
+                break
+            time.sleep(0.05)
+        for tid in tids:
+            self.scheduler.remove(tid)
+        return tids
 
     # ------------------------------------------------------------------
     # 红黑榜（NJU-Hub 公共评价库）
@@ -475,6 +666,7 @@ class XkApp(QObject):
                     parent=self._info_parent(),
                 )
             self.course_page.load_batches()
+            self.load_account_data()
             self.load_ratings()
         else:
             # 不静默失败：把中文原因留在登录卡状态标签上
@@ -501,6 +693,7 @@ class XkApp(QObject):
         task = self._build_task(course, card)
         if self.scheduler.add_task(task):
             self.scheduler.start(teaching_class_id)
+            self._persist_tasks(force=True)
             InfoBar.info(
                 title="已加入抢课任务",
                 content=f"「{course.course_name}」已加入抢课",
@@ -967,12 +1160,20 @@ class XkApp(QObject):
             task.begin_time = cfg["begin_time"]
             task.use_timed_start = cfg["timed"]
         self.scheduler.start(teaching_class_id)
+        self._persist_tasks(force=True)
 
     def _on_task_stop_requested(self, teaching_class_id):
         self.scheduler.stop(teaching_class_id)
+        self._persist_tasks(force=True)
 
     def _on_task_removed(self, teaching_class_id):
         self.scheduler.remove(teaching_class_id)
+        self._persist_tasks(force=True)
+
+    def _on_timed_start_toggled(self, teaching_class_id, enabled):
+        """「定时开始」开关切换：即时生效（直连调度器）并持久化。"""
+        self.scheduler.set_timed_start(teaching_class_id, enabled)
+        self._persist_tasks(force=True)
 
     def _on_clear_all_requested(self):
         """任务页「一键清空」（已二次确认）：停止全部 → 调度器任务表清空 →
@@ -1015,8 +1216,9 @@ class XkApp(QObject):
         self._clearAllReady.emit()
 
     def _on_clear_all_ready(self):
-        """主线程收尾：移除全部任务卡片并提示。"""
+        """主线程收尾：移除全部任务卡片、清空账号桶并提示。"""
         self.task_page.clear_all()
+        self._persist_tasks(force=True)
         InfoBar.success(
             title="已清空",
             content="已清空全部任务",
@@ -1036,6 +1238,7 @@ class XkApp(QObject):
         if isinstance(params, dict):
             logging.debug("任务参数变更：%s %s", teaching_class_id, params)
             self.scheduler.set_task_params(teaching_class_id, **params)
+            self._persist_tasks(force=True)
 
     # ------------------------------------------------------------------
     # 调度器信号 → 任务页 / InfoBar
@@ -1047,16 +1250,21 @@ class XkApp(QObject):
             card.set_status(_STATE_TEXT.get(state, state))
             # 状态驱动按钮：开始/继续 与 停止 的可用性与文案跟随实际状态
             card.apply_state(state)
+        # 状态迁移是持久化的关键时点（强制落盘，保证「停止前状态」不丢）
+        self._persist_tasks(force=True)
 
     def _on_task_progress(self, teaching_class_id, attempts, repeat):
         card = self.task_page.get_task(teaching_class_id)
         if card is not None:
             card.set_progress(attempts, repeat)
+        # 计数节流落盘（避免每次尝试都写盘）
+        self._persist_tasks()
 
     def _on_task_seat_check(self, teaching_class_id, count):
         card = self.task_page.get_task(teaching_class_id)
         if card is not None:
             card.set_seat_check(count)
+        self._persist_tasks()
 
     def _on_task_message(self, teaching_class_id, msg):
         card = self.task_page.get_task(teaching_class_id)
@@ -1078,6 +1286,8 @@ class XkApp(QObject):
             return
         if task.state == TaskState.STOPPED:
             return
+        # 终态强制落盘（保存成功/失败结果与计数）
+        self._persist_tasks(force=True)
         # 兜底：服务端 msg 可能为 null/空，拼接前统一清洗，绝不出现 "...None"
         msg = (msg or "").strip()
         card = self.task_page.get_task(teaching_class_id)
@@ -1144,6 +1354,11 @@ class XkApp(QObject):
                 logout()
         except Exception as e:  # noqa: BLE001 - 登出失败不影响本地清理
             logging.debug(f"退出登录请求失败：{e}")
+        # 停任务 + 按当前账号落盘（工作线程不碰 QWidget；卡片清空在主线程收尾）
+        try:
+            self._suspend_tasks(clear_cards=False)
+        except Exception as e:  # noqa: BLE001
+            logging.debug(f"退出登录时挂起任务失败：{e}")
         self._logoutReady.emit()
 
     def _on_account_logout_ready(self):
@@ -1153,6 +1368,8 @@ class XkApp(QObject):
             # 显式退出 ≠ 删除账号：user/pwd 与 accounts 列表都保留（多账号
             # 管理），用户回到登录界面可从「已保存的账号」一键回填重新登录
         self._clear_session_only()
+        # 清空任务卡片（任务已由 worker 落盘并停止 / 移除，卡片只在主线程清）
+        self.task_page.clear_all()
         self._enter_logged_out()
         logging.info("已退出登录并清除本地会话（账号记录保留）")
         InfoBar.success(
@@ -1335,4 +1552,8 @@ class XkApp(QObject):
         except Exception:
             logging.exception("关闭时退出登录失败")
         self._uninstall_exit_hooks()
+        # 关闭前先按「停止前状态」落盘（RUNNING 等），随后抑制 worker 收尾产生的
+        # STOPPED 终态再次写盘，保证重启后能恢复关闭前的开始/结束状态
+        self._persist_tasks(force=True)
+        self._suppress_task_persist = True
         self.scheduler.shutdown()

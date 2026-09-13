@@ -11,7 +11,16 @@ DEFAULTS = {
     # 多账号列表（高级多账户管理）：元素 {"user": str, "pwd": str, "last_used": float}
     "accounts": [],
     "session": {"cookies": {}, "token": "", "timestamp": 0},
+    # 旧全局收藏 / 任务（老版本遗留）：登录时经 state.migrate_account_data
+    # 迁移进按账号的桶，保留键以兼容升级与旧测试
     "favorites": [],
+    "tasks": [],
+    # 当前账号（学号）：登录成功后写入，收藏 / 任务据此分桶
+    "current_account": "",
+    # 按账号分桶的本地收藏：{学号: [收藏记录, ...]}
+    "favorites_by_account": {},
+    # 按账号分桶的抢课任务：{学号: [任务记录, ...]}
+    "tasks_by_account": {},
     "scheduler": {
         # 随机延迟默认 1~2 秒（2026-08-31 由 0.5~1.5 调整；旧值经
         # get_scheduler_config 的迁移逻辑自动升级，见 _OLD_DELAY_DEFAULTS）

@@ -1,8 +1,13 @@
-"""本地持久化层（计划 todo 9）：账号、会话、本地收藏、调度配置、选中状态。
+"""本地持久化层（计划 todo 9）：账号、会话、本地收藏、抢课任务、调度配置、选中状态。
 
 全部经 `AddonSettingProxy` 读写（命名空间 addonSettings/nju-xk/），
 不直接打开 settings.json。收藏完全本地实现，严禁调用任何服务端收藏接口
 （favorite.do / queryfavorite.do）。收藏以 `teaching_class_id` 为唯一键。
+
+账号绑定：收藏与抢课任务都按**当前学号**（``current_account``，登录时写入，
+回退顶层 ``user``）分桶存储 —— ``favorites_by_account`` / ``tasks_by_account``。
+未设置当前账号时（纯本地测试 / 老数据）回退到旧的全局键 ``favorites`` /
+``tasks``；登录时经 :func:`migrate_account_data` 把旧全局数据迁移进账号桶。
 """
 from __future__ import annotations
 
@@ -11,18 +16,65 @@ import time
 from . import settings as _settings
 
 
-# ==================== 收藏（本地） ====================
+# ==================== 当前账号 ====================
 
 
-def list_favorites(setting) -> list:
-    """返回本地收藏列表；数据损坏（非 list）时返回空列表。"""
-    value = setting.read("favorites")
-    if isinstance(value, list):
+def current_account(setting) -> str:
+    """当前账号（学号）：``current_account`` 优先，回退顶层 ``user``。
+
+    两者都缺失 / 非字符串时返回空串（此时收藏/任务走旧全局键，兼容老数据）。
+    """
+    if setting is None:
+        return ""
+    value = setting.read("current_account")
+    if isinstance(value, str) and value:
         return value
-    return []
+    user = setting.read("user")
+    return user if isinstance(user, str) else ""
 
 
-def add_favorite(setting, course: dict) -> bool:
+def set_current_account(setting, user) -> None:
+    """设置当前账号（学号）；登录成功后由装配层调用。"""
+    setting.save("current_account", str(user or ""))
+
+
+def _resolve_account(setting, account=None) -> str:
+    """显式 ``account`` 优先，否则取 :func:`current_account`。"""
+    if account:
+        return str(account)
+    return current_account(setting)
+
+
+# ==================== 收藏（本地，按账号） ====================
+
+
+def _favorites_map(setting) -> dict:
+    value = setting.read("favorites_by_account")
+    return value if isinstance(value, dict) else {}
+
+
+def list_favorites(setting, account=None) -> list:
+    """返回当前账号的本地收藏列表；数据损坏（非 list）时返回空列表。"""
+    key = _resolve_account(setting, account)
+    if key:
+        value = _favorites_map(setting).get(key)
+        return value if isinstance(value, list) else []
+    value = setting.read("favorites")
+    return value if isinstance(value, list) else []
+
+
+def _save_favorites(setting, favorites: list, account=None) -> None:
+    """写回收藏：有账号 → 账号桶；无账号 → 旧全局键（兼容测试/老数据）。"""
+    key = _resolve_account(setting, account)
+    if key:
+        mapping = _favorites_map(setting)
+        mapping[key] = favorites
+        setting.save("favorites_by_account", mapping)
+    else:
+        setting.save("favorites", favorites)
+
+
+def add_favorite(setting, course: dict, account=None) -> bool:
     """新增收藏，以 `teaching_class_id` 为唯一键。
 
     已存在则幂等返回 False（不重复添加）；新增加入并返回 True。
@@ -33,55 +85,121 @@ def add_favorite(setting, course: dict) -> bool:
     tid = course.get("teaching_class_id")
     if tid is None:
         return False
-    favorites = list_favorites(setting)
+    favorites = list_favorites(setting, account)
     for fav in favorites:
         if isinstance(fav, dict) and fav.get("teaching_class_id") == tid:
             return False
     favorites.append(dict(course))
-    setting.save("favorites", favorites)
+    _save_favorites(setting, favorites, account)
     return True
 
 
-def remove_favorite(setting, teaching_class_id) -> bool:
+def remove_favorite(setting, teaching_class_id, account=None) -> bool:
     """按 teaching_class_id 移除收藏；不存在返回 False。"""
-    favorites = list_favorites(setting)
+    favorites = list_favorites(setting, account)
     kept = [
         fav for fav in favorites
         if not (isinstance(fav, dict) and fav.get("teaching_class_id") == teaching_class_id)
     ]
     if len(kept) == len(favorites):
         return False
-    setting.save("favorites", kept)
+    _save_favorites(setting, kept, account)
     return True
 
 
-def is_favorited(setting, teaching_class_id) -> bool:
+def is_favorited(setting, teaching_class_id, account=None) -> bool:
     return any(
         isinstance(fav, dict) and fav.get("teaching_class_id") == teaching_class_id
-        for fav in list_favorites(setting)
+        for fav in list_favorites(setting, account)
     )
 
 
-def update_favorite(setting, teaching_class_id, patch: dict) -> bool:
+def update_favorite(setting, teaching_class_id, patch: dict, account=None) -> bool:
     """按 teaching_class_id 精确匹配后合并字段（刷新人数/容量/概率）。
 
     只更新目标那条，同 course_number 的其他教学班不受影响；不存在返回 False。
     """
     if not isinstance(patch, dict):
         return False
-    favorites = list_favorites(setting)
+    favorites = list_favorites(setting, account)
     for i, fav in enumerate(favorites):
         if isinstance(fav, dict) and fav.get("teaching_class_id") == teaching_class_id:
             merged = dict(fav)
             merged.update(patch)
             favorites[i] = merged
-            setting.save("favorites", favorites)
+            _save_favorites(setting, favorites, account)
             return True
     return False
 
 
-def clear_favorites(setting) -> None:
-    setting.save("favorites", [])
+def clear_favorites(setting, account=None) -> None:
+    _save_favorites(setting, [], account)
+
+
+# ==================== 抢课任务（本地，按账号） ====================
+
+
+def _tasks_map(setting) -> dict:
+    value = setting.read("tasks_by_account")
+    return value if isinstance(value, dict) else {}
+
+
+def list_tasks(setting, account=None) -> list:
+    """返回当前账号的持久化抢课任务记录（dict 列表）；损坏时返回空列表。"""
+    key = _resolve_account(setting, account)
+    if key:
+        value = _tasks_map(setting).get(key)
+        return value if isinstance(value, list) else []
+    value = setting.read("tasks")
+    return value if isinstance(value, list) else []
+
+
+def save_tasks(setting, tasks: list, account=None) -> None:
+    """写回当前账号的抢课任务记录；非 list 忽略。"""
+    if not isinstance(tasks, list):
+        return
+    key = _resolve_account(setting, account)
+    if key:
+        mapping = _tasks_map(setting)
+        mapping[key] = tasks
+        setting.save("tasks_by_account", mapping)
+    else:
+        setting.save("tasks", tasks)
+
+
+def clear_tasks(setting, account=None) -> None:
+    save_tasks(setting, [], account)
+
+
+# ==================== 旧数据迁移（全局 → 账号桶） ====================
+
+
+def migrate_account_data(setting, account) -> None:
+    """把旧全局 ``favorites`` / ``tasks`` 迁移进指定账号桶（幂等）。
+
+    仅当账号桶尚不存在且旧全局数据非空时迁移，迁移后清空旧全局键。
+    重复调用安全（第二次账号桶已存在，直接返回）。
+    """
+    if setting is None:
+        return
+    key = str(account or "")
+    if not key:
+        return
+    _migrate_bucket(setting, "favorites", "favorites_by_account", key)
+    _migrate_bucket(setting, "tasks", "tasks_by_account", key)
+
+
+def _migrate_bucket(setting, legacy_key, map_key, account) -> None:
+    mapping = setting.read(map_key)
+    if not isinstance(mapping, dict):
+        mapping = {}
+    if account in mapping:
+        return
+    legacy = setting.read(legacy_key)
+    if isinstance(legacy, list) and legacy:
+        mapping[account] = legacy
+        setting.save(map_key, mapping)
+        setting.save(legacy_key, [])
 
 
 # ==================== 账号与会话 ====================

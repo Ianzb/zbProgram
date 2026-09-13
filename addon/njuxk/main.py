@@ -283,6 +283,8 @@ class MainPage(QWidget):
             self.enter_logged_in(
                 str(getattr(app.client, "student_code", "") or "")
             )
+            # 恢复当前账号的收藏与抢课任务（含继续运行关闭前运行中的任务）
+            app.load_account_data()
         elif app.course_page.has_saved_account():
             # 重启后没有可用会话，但本地存了账号密码 → 自动重新登录一次
             app.start_auto_login()
