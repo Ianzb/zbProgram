@@ -264,8 +264,9 @@ class XkApp(QObject):
         # 1/3. 课程页 / 收藏页 单卡「加入抢课」→ 创建任务并启动
         self.course_page.grabRequested.connect(self._on_grab_requested)
         self.favorites_page.grabRequested.connect(self._on_grab_requested)
-        # 1b. 课程页单卡「立即报名」→ 单次提交，结果经 enrollFinished 回主线程
+        # 1b. 课程页/收藏页单卡「立即报名」→ 单次提交，结果经 enrollFinished 回主线程
         self.course_page.enrollRequested.connect(self._on_enroll_requested)
+        self.favorites_page.enrollRequested.connect(self._on_enroll_requested)
         self.enrollFinished.connect(self._on_enroll_finished)
         # 1c. 课程页/收藏页/结果页「退选」→ 二次确认 → 单次退课，结果经
         # dropFinished（结果页卡片 from_result_row 自带 batch_code，同流程）
@@ -846,13 +847,16 @@ class XkApp(QObject):
         self._thread_pool().submit(self._enroll_worker, course)
 
     def _find_enroll_course(self, teaching_class_id):
-        """取报名所需 Course：先选课页当前列表，再退到两个结果页与本地收藏记录。
+        """取报名所需 Course：先选课页当前列表，再收藏页卡片 / 结果页 / 本地收藏记录。
 
-        顺序：选课页卡片 → 结果页已加载列表（我的课程 / 我的报名）→ 本地收藏。
-        都没有返回 ``None``（调用方弹「未找到课程信息」）。收藏记录是 dict，
-        转成 ``models.Course`` 后与选课页卡片走同一条提交路径。
+        顺序：选课页卡片 → 收藏页卡片 → 结果页已加载列表（我的课程 / 我的报名）→
+        本地收藏。都没有返回 ``None``（调用方弹「未找到课程信息」）。收藏记录是
+        dict，转成 ``models.Course`` 后与选课页卡片走同一条提交路径。
         """
         card = self.course_page.cardGroup.getCard(teaching_class_id)
+        if card is not None and getattr(card, "course", None) is not None:
+            return card.course
+        card = self.favorites_page.cardGroup.getCard(teaching_class_id)
         if card is not None and getattr(card, "course", None) is not None:
             return card.course
         for page in (self.my_courses_page, self.my_enroll_page):

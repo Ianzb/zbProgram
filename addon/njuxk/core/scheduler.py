@@ -20,11 +20,11 @@
 请求最多再等一个超时窗口（不强杀线程）。等待间隔用 ``event.wait`` 实现，停止可
 立即打断睡眠。
 
-语义约定（已与用户确认）：``repeat=0`` 表示不限次数（成功即停）；``repeat>0``
-表示**每轮**最大**总请求数**（抢课请求 ``attempts`` + 余量检测 ``seat_checks``，
-``start()`` 重启即开启新一轮）；**成功即停**与重复次数无关。计数是累计值，重启
-**不归零**（继续计数），``attempts_base`` 记录本轮起点总请求数；若要从头开始，
-调用方应先 ``remove()`` 再 ``add_task()``。
+语义约定：``repeat=0`` 表示不限次数（成功即停）；``repeat>0`` 表示任务**生命周期
+内**最大**总请求数**（抢课请求 ``attempts`` + 余量检测 ``seat_checks``），达到即
+终态失败、**不再继续**（点击「继续」也会因已达上限立即失败）；**成功即停**与重复
+次数无关。计数是累计值，重启**不归零**；若要从头开始，调用方应先 ``remove()``
+再 ``add_task()``。
 
 任务键约定：所有任务表 / 定时器 / 信号一律以 ``GrabTask.task_id`` 为键（同一课程
 可建多个任务）；``get_task`` 在 ``task_id`` 未命中时回退按 ``teaching_class_id``
@@ -167,8 +167,6 @@ class GrabTask:
     state: str = TaskState.WAITING
     #: 抢课请求次数（每次真正发 volunteer +1；首抢也计入）
     attempts: int = 0
-    #: 本轮起始**总请求数**（抢课请求 + 余量检测；start() 重启时置为当前总数）
-    attempts_base: int = 0
     #: 余量检测次数（每次真正发起余量查询 +1；开始时的无条件首抢不计）
     seat_checks: int = 0
     last_msg: str = ""
@@ -223,7 +221,6 @@ class GrabTask:
         task.use_timed_start = _as_bool(data.get("use_timed_start"), True)
         task.want_running = _as_bool(data.get("want_running"), True)
         task.attempts = _as_int(data.get("attempts"), 0)
-        task.attempts_base = _as_int(data.get("attempts_base"), 0)
         task.seat_checks = _as_int(data.get("seat_checks"), 0)
         task.last_msg = _as_str(data.get("last_msg"), "")
         state = _as_str(data.get("state"), TaskState.WAITING)
@@ -410,7 +407,6 @@ class TaskScheduler(QObject):
             task.state = TaskState.WAITING
             task.want_running = True
             task.attempts = 0
-            task.attempts_base = 0
             task.seat_checks = 0
             task.last_msg = ""
         self.taskStateChanged.emit(tid, task.state)
@@ -466,9 +462,9 @@ class TaskScheduler(QObject):
         - 拒绝：``RUNNING``（已在跑，防重复提交）、``SUCCESS``（已抢到，无需再抢）；
         - 重启时做三件事：清空停止标志 ``_stop_events``、复位 ``_submitted``、
           状态回 ``WAITING`` 并发 ``taskStateChanged``；
-        - 重启**保留** ``attempts``（继续计数，不归零），``repeat`` 表示**每轮**
-          次数（``attempts_base`` 记录本轮起点）；若要从头开始，调用方应先
-          ``remove()`` 再 ``add_task()``。
+        - 重启**保留** ``attempts`` / ``seat_checks``（继续计数，不归零），
+          ``repeat`` 是**生命周期累计**上限：已达上限时重启会立即判定失败，
+          不再发起请求；若要从头开始，调用方应先 ``remove()`` 再 ``add_task()``。
 
         返回：``True`` = 已启动/已安排/已判定结束；``False`` = 无法启动。
         """
@@ -491,7 +487,6 @@ class TaskScheduler(QObject):
                     event = self._stop_events.get(key)
                     if event is not None:
                         event.clear()
-                    task.attempts_base = task.total_requests
                     task.state = TaskState.WAITING
                 # 用户意图：开始/继续 → 希望运行（与运行时 state 分离，供持久化）
                 task.want_running = True
@@ -853,10 +848,9 @@ class TaskScheduler(QObject):
                 )
                 self._finish(task, TaskState.SUCCESS, True, "已在课表中")
                 return
-            # 重复次数检查（repeat 表示「每轮」**总请求数**上限：抢课请求 +
-            # 余量检测；attempts_base 为本轮起点总请求数）
-            if (task.repeat > 0
-                    and task.total_requests - task.attempts_base >= task.repeat):
+            # 重复次数检查（repeat 表示任务**生命周期累计**总请求数上限：抢课请求 +
+            # 余量检测；达到即失败，重启/继续不会重置，避免超过上限后仍无限继续）
+            if task.repeat > 0 and task.total_requests >= task.repeat:
                 logger.warning(
                     "任务失败: tid=%s 累计总请求=%d 原因=已达最大尝试次数(%d)",
                     tid, task.total_requests, task.repeat,
@@ -901,8 +895,9 @@ class TaskScheduler(QObject):
             # （默认 1~2s）；QoS 为指数退避 qos_backoff_base×2^n（上限 qos_backoff_max，
             # 默认 3s→15s）再加 0~30% 抖动。以下三处 _sleep_interruptible 即延时点。
             if outcome == "wait":
-                # 先到先得：当前无剩余名额。未发请求、**不计尝试次数**，
-                # 延迟后继续检测（不受 repeat 限制，直到出现余量或用户停止）。
+                # 先到先得：当前无剩余名额。未发抢课请求、不计 ``attempts``，但余量
+                # 检测本身计入 ``seat_checks``（总请求数 = attempts + seat_checks），
+                # 因此同样受 ``repeat`` 累计上限约束：查满上限即失败停止。
                 qos_hit_count = max(0, qos_hit_count - 1)
                 delay = random.uniform(
                     max(0.0, float(task.delay_min)),

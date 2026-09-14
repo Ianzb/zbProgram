@@ -70,6 +70,9 @@ class FavoritesPage(QWidget):
     信号：
         grabRequested(str)      —— 单个抢课请求（teaching_class_id）
         grabAllRequested(list)  —— 批量抢课请求（teaching_class_id 列表）
+        enrollRequested(str)    —— 立即报名请求（teaching_class_id），转发自卡片
+            （收藏页卡片与选课页共用 ``CourseCard``，右侧「立即报名」按钮此前
+            未接线，点击无反应；现与选课页走同一 ``_on_enroll_requested`` 流程）
         dropRequested(str)      —— 退选请求（teaching_class_id），转发自卡片
             （收藏页卡片与选课页共用 ``CourseCard``，已报名时同样显示「退选」）
         favoritesChanged()      —— 收藏集合结构变化（移除/清空）
@@ -82,6 +85,7 @@ class FavoritesPage(QWidget):
 
     grabRequested = Signal(str)
     grabAllRequested = Signal(list)
+    enrollRequested = Signal(str)
     dropRequested = Signal(str)
     favoritesChanged = Signal()
 
@@ -234,6 +238,7 @@ class FavoritesPage(QWidget):
             card.set_rating(self._lookup_rating(card.course))
             card.favoriteToggled.connect(self._on_card_favorite_toggled)
             card.grabRequested.connect(self.grabRequested)
+            card.enrollRequested.connect(self.enrollRequested)
             card.dropRequested.connect(self.dropRequested)
             card.remarkResolved.connect(self._on_remark_resolved)
             self.cardGroup.addCard(card, wid=tid)

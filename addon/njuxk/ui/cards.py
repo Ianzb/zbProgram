@@ -14,9 +14,10 @@
   详细信息按钮放到**课程标题文字右边紧贴**（同一行、小间距 4px，不再占用
   独立的按钮列）；
 - 右侧按钮列：收藏/取消收藏（``PushButton(FIF.HEART, "收藏")``）、立即报名
-  （``PrimaryPushButton``，单次提交一次报名请求）、加入抢课
-  （``PushButton(FIF.PLAY, "加入抢课")``，加入任务列表持续尝试）、退选
-  （``PushButton(FIF.DELETE, "退选")``，仅已报名时显示，带二次确认）。
+  （``PrimaryPushButton``，单次提交一次报名请求；**已满时降级为普通按钮**外观
+  但仍可点击）、加入抢课（``PushButton(FIF.PLAY, "加入抢课")``，加入任务列表
+  持续尝试）、退选（``PushButton(FIF.DELETE, "退选")``，仅已报名时显示，带二次
+  确认）。
 
 详细信息弹窗（``CourseInfoDialog``，2026-09 大改）：
 - **第一部分 课程大纲**：本地课程既有展示项（课程名/代码/教师/学分/校区/时间地点/
@@ -49,8 +50,9 @@ QLabel 富文本 + ``zbw.CopyTextButton`` + ``ui/text_select.make_selectable``�
 - ``退选``：退掉已报名的课（网页 UI 用词是「退选」，不是「退课」），强制二次确认。
 
 已报名（``is_choose=="1"``）时：``立即报名`` 与 ``加入抢课`` **隐藏**（已报名的课
-不能再报名/抢课），改显示 ``退选``；未报名但已满（``is_full=="1"``）时：两个报名
-按钮**同时禁用**并给出原因 tooltip（已满无需再报名，也无需再抢）。
+不能再报名/抢课），改显示 ``退选``；未报名但已满（``is_full=="1"``）时：``立即报名``
+**仍可点击**（单次尝试捡漏，服务端可能以「已满」拒绝）但降级为**普通按钮**外观，
+``加入抢课`` 保持可用并给出捡漏 tooltip。
 
 组件可用性说明：qfluentwidgets 1.11.3 的 ``FluentIcon`` 只有 ``HEART`` 一个心形图标
 （无 HEART_FILLED），因此收藏按钮切换时图标保持 ``FIF.HEART``，仅文本在
@@ -96,6 +98,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     RoundMenu,
+    setCustomStyleSheet,
     SmoothScrollArea,
     StrongBodyLabel,
     SubtitleLabel,
@@ -121,6 +124,45 @@ KV_V_SPACING = 4
 #: 浅色深橙、深色亮橙，明暗主题都可读）
 _REMARK_LIGHT = "#9a5b00"
 _REMARK_DARK = "#ffb02e"
+
+#: 已满课程的「立即报名」按钮降级为**普通按钮**样式（用户需求：已满也能点，
+#: 但外观要区别于未满时的主按钮）。``PrimaryPushButton`` 的主色来自库内置
+#: ``button.qss`` 中以类名为选择器的规则；自定义 QSS 追加在内置 QSS 之后、
+#: 选择器同为 ``PrimaryPushButton``，因此可覆盖主色。色值取自内置 ``button.qss``
+#: 里普通 ``PushButton`` 的规则（浅/深两套）。
+_PLAIN_ENROLL_QSS_LIGHT = """
+PrimaryPushButton {
+    color: black;
+    background: rgba(255, 255, 255, 0.7);
+    border: 1px solid rgba(0, 0, 0, 0.073);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.183);
+}
+PrimaryPushButton:hover {
+    background: rgba(249, 249, 249, 0.5);
+}
+PrimaryPushButton:pressed {
+    color: rgba(0, 0, 0, 0.63);
+    background: rgba(249, 249, 249, 0.3);
+    border-bottom: 1px solid rgba(0, 0, 0, 0.073);
+}
+"""
+
+_PLAIN_ENROLL_QSS_DARK = """
+PrimaryPushButton {
+    color: white;
+    background: rgba(255, 255, 255, 0.0605);
+    border: 1px solid rgba(255, 255, 255, 0.053);
+    border-top: 1px solid rgba(255, 255, 255, 0.08);
+}
+PrimaryPushButton:hover {
+    background: rgba(255, 255, 255, 0.0837);
+}
+PrimaryPushButton:pressed {
+    color: rgba(255, 255, 255, 0.786);
+    background: rgba(255, 255, 255, 0.0326);
+    border-top: 1px solid rgba(255, 255, 255, 0.053);
+}
+"""
 
 
 def _selected_table_text(table) -> str:
@@ -310,6 +352,8 @@ class CourseCard(zbw.CardWidget):
         self.favButton = PushButton(FIF.HEART, "收藏", self)
         self.favButton.setToolTip("收藏到本地收藏集")
         self.enrollButton = PrimaryPushButton("立即报名", self)
+        # 已满课程把「立即报名」降级为普通按钮外观（见 _set_enroll_plain）
+        self._enroll_plain = False
         self.grabButton = PushButton(FIF.PLAY, "加入抢课", self)
         # 退选/取消报名：结果页模式（我的课程/我的报名）唯一动作按钮，文案由
         # 构造参数 drop_label 决定；普通模式仅已报名时显示，点击后由装配层弹二次确认
@@ -536,12 +580,13 @@ class CourseCard(zbw.CardWidget):
         self._rating_dialog.exec()
 
     def _update_action_buttons(self):
-        """已报名 → 隐藏报名/抢课并显示「退选」；已满 → 两个按钮同时禁用。
+        """已报名 → 隐藏报名/抢课并显示「退选」；已满 → 报名按钮可点但降级为普通按钮。
 
         已报名（``is_choose=="1"``）：不能再报名也不能再抢，因此**隐藏**两个按钮
         （不是禁用——禁用会留下两个点不动的按钮），改显示「退选」；
-        已满（``is_full=="1"``）：既无需再报名，也无需再抢，两个按钮跟随同一套
-        禁用规则并给出原因 tooltip，避免「能加入抢课却不能报名」的语义矛盾。
+        已满（``is_full=="1"``）：仍允许点「立即报名」单次尝试（捡漏，服务端可能
+        以「已满」拒绝），但按钮**降级为普通按钮**外观，以区别于未满时的主按钮；
+        「加入抢课」保持可用（等待名额释放后自动抢）。
         """
         if self.course is None:
             return
@@ -564,6 +609,7 @@ class CourseCard(zbw.CardWidget):
         if self.course.is_choose == "1":
             self.enrollButton.hide()
             self.grabButton.hide()
+            self._set_enroll_plain(False)
             self.dropButton.setVisible(True)
             self.dropButton.setEnabled(True)
             self.dropButton.setToolTip(f"{self._drop_label}该课程（需二次确认）")
@@ -572,15 +618,20 @@ class CourseCard(zbw.CardWidget):
             self.enrollButton.setVisible(True)
             self.grabButton.setVisible(True)
             if self.course.is_full == "1":
-                # 已满：不支持立即报名（会被服务端拒绝），但**支持加入抢课**
-                # （捡漏模式：等待名额释放后自动抢），随机分配与先到先得一致
-                self.enrollButton.setEnabled(False)
-                self.enrollButton.setToolTip("课程已满，无法立即报名")
+                # 已满：仍可点「立即报名」单次尝试（可能被服务端拒绝），但外观
+                # 降级为**普通按钮**；「加入抢课」保持可用（捡漏模式：等待名额
+                # 释放后自动抢），随机分配与先到先得一致
+                self.enrollButton.setEnabled(True)
+                self.enrollButton.setToolTip(
+                    "课程已满：仍可点击尝试报名一次（若无名额会被服务端拒绝）"
+                )
+                self._set_enroll_plain(True)
                 self.grabButton.setEnabled(True)
                 self.grabButton.setToolTip(
                     "课程已满：加入抢课任务后自动等待名额（捡漏）"
                 )
             else:
+                self._set_enroll_plain(False)
                 self._set_action_enabled(
                     True,
                     "立即提交一次报名请求，结果马上弹出（只试一次）",
@@ -589,8 +640,26 @@ class CourseCard(zbw.CardWidget):
         # 可见按钮集合变化（报名/抢课 ⇄ 退选）后重排按钮列，避免底部空白
         self._relayout_action_buttons()
 
+    def _set_enroll_plain(self, plain):
+        """切换「立即报名」外观：``True`` 普通按钮（已满捡漏），``False`` 主按钮。
+
+        用 ``setCustomStyleSheet`` 覆盖 ``PrimaryPushButton`` 的主色（浅/深两套）；
+        传空串即恢复内置主按钮样式（qfluentwidgets 按「内置 QSS + 自定义 QSS」
+        重新合成，不会残留上一次的自定义样式）。
+        """
+        plain = bool(plain)
+        if plain == self._enroll_plain:
+            return
+        self._enroll_plain = plain
+        setCustomStyleSheet(
+            self.enrollButton,
+            _PLAIN_ENROLL_QSS_LIGHT if plain else "",
+            _PLAIN_ENROLL_QSS_DARK if plain else "",
+        )
+
     def _set_action_enabled(self, enabled, enroll_tip, grab_tip):
         """统一设置两个动作按钮的可用性与 tooltip。"""
+        self._set_enroll_plain(False)
         self.enrollButton.setEnabled(enabled)
         self.enrollButton.setToolTip(enroll_tip)
         self.grabButton.setEnabled(enabled)
