@@ -283,10 +283,13 @@ class XkApp(QObject):
         self.task_page.taskStartRequested.connect(self._on_task_start_requested)
         self.task_page.taskStopRequested.connect(self._on_task_stop_requested)
         self.task_page.taskRemoved.connect(self._on_task_removed)
-        # 5a. 任务页「一键清空」→ 停止并移除全部任务（二次确认在任务页完成）
+        # 5a. 任务页「一键开始 / 一键停止」→ 批量启动可开始 / 停止运行中的任务
+        self.task_page.startAllRequested.connect(self._on_start_all_requested)
+        self.task_page.stopAllRequested.connect(self._on_stop_all_requested)
+        # 5b. 任务页「一键清空」→ 停止并移除全部任务（二次确认在任务页完成）
         self.task_page.clearAllRequested.connect(self._on_clear_all_requested)
         self._clearAllReady.connect(self._on_clear_all_ready)
-        # 5b. 参数/开关即时生效：直连调度器，不经过 start()；改动后持久化任务
+        # 5c. 参数/开关即时生效：直连调度器，不经过 start()；改动后持久化任务
         self.task_page.timedStartToggled.connect(self._on_timed_start_toggled)
         self.task_page.paramsChanged.connect(self._on_task_params_changed)
         # 6/7/8/9. 调度器信号 → 任务页 / InfoBar
@@ -327,8 +330,8 @@ class XkApp(QObject):
     def _open_settings(self):
         """打开设置对话框（挂 MainPage，绝不挂宿主窗口；本地读写无网络请求）。
 
-        保存成功后 ``configSaved`` → ``scheduler.reload_config()``，使并发线程数 /
-        最小请求间隔 / QoS 退避等调度器参数**即时生效**（不必重启任务）。
+        保存成功后 ``configSaved`` → ``scheduler.reload_config()``，使最小请求间隔 /
+        QoS 退避等调度器参数**即时生效**（不必重启任务）。
         """
         dialog = SettingsDialog(setting=self._setting, parent=self._info_parent())
         dialog.configSaved.connect(self.scheduler.reload_config)
@@ -1198,8 +1201,14 @@ class XkApp(QObject):
         停止/失败后点「继续」走同一条路径：``scheduler.start`` 支持从
         ``STOPPED``/``FAILED`` 重启（清空停止标志、复位提交标志、attempts 继续计数）。
         """
-        task = self.scheduler.get_task(teaching_class_id)
-        card = self.task_page.get_task(teaching_class_id)
+        self._sync_task_params_from_card(teaching_class_id)
+        self.scheduler.start(teaching_class_id)
+        self._persist_tasks(force=True)
+
+    def _sync_task_params_from_card(self, task_id):
+        """把任务卡片当前参数同步到调度器任务（开始前调用；缺失则忽略）。"""
+        task = self.scheduler.get_task(task_id)
+        card = self.task_page.get_task(task_id)
         if task is not None and card is not None:
             cfg = card.config()
             task.delay_min = cfg["delay_min"]
@@ -1207,8 +1216,61 @@ class XkApp(QObject):
             task.repeat = cfg["repeat"]
             task.begin_time = cfg["begin_time"]
             task.use_timed_start = cfg["timed"]
-        self.scheduler.start(teaching_class_id)
+
+    def _on_start_all_requested(self):
+        """「一键开始」：启动全部**可开始**的任务。
+
+        「可开始」以各卡片自身状态为准（对齐卡片「开始/继续」按钮的可用性）：
+        已在跑（``RUNNING``）或已完成（``SUCCESS``）的任务跳过，其余
+        （``WAITING`` / ``STOPPED`` / ``FAILED``）逐个按卡片当前参数启动。
+        """
+        started = 0
+        for card in self.task_page.getCards():
+            tid = getattr(card, "task_id", None)
+            if tid is None:
+                continue
+            task = self.scheduler.get_task(tid)
+            if task is None or task.state in (
+                    TaskState.RUNNING, TaskState.SUCCESS):
+                continue
+            self._sync_task_params_from_card(tid)
+            if self.scheduler.start(tid):
+                started += 1
         self._persist_tasks(force=True)
+        logging.info("一键开始：已启动 %d 个任务", started)
+        InfoBar.success(
+            title="一键开始",
+            content=f"已开始 {started} 个任务",
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=3000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self._info_parent(),
+        )
+
+    def _on_stop_all_requested(self):
+        """「一键停止」：停止全部**正在运行**的任务（其余状态按卡片自身状态跳过）。"""
+        stopped = 0
+        for card in self.task_page.getCards():
+            tid = getattr(card, "task_id", None)
+            if tid is None:
+                continue
+            task = self.scheduler.get_task(tid)
+            if task is None or task.state != TaskState.RUNNING:
+                continue
+            if self.scheduler.stop(tid):
+                stopped += 1
+        self._persist_tasks(force=True)
+        logging.info("一键停止：已停止 %d 个任务", stopped)
+        InfoBar.info(
+            title="一键停止",
+            content=f"已停止 {stopped} 个任务",
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=3000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=self._info_parent(),
+        )
 
     def _on_task_stop_requested(self, teaching_class_id):
         self.scheduler.stop(teaching_class_id)

@@ -30,7 +30,6 @@ DEFAULTS = {
         "repeat": 100,
         # 新建任务默认开启定时开始（2026-08-31 需求，设置页可改）
         "use_timed_start": True,
-        "max_workers": 3,
         # 全局令牌桶最小请求间隔（秒）：设置页可改，scheduler.MIN_INTERVAL 为出厂默认
         "min_interval": 0.35,
         "qos_backoff_base": 3.0,
@@ -60,7 +59,6 @@ _SCHEDULER_NUMERIC = {
     "delay_min": (1.0, float),
     "delay_max": (2.0, float),
     "repeat": (100, _to_int),
-    "max_workers": (3, _to_int),
     "min_interval": (0.35, float),
     "qos_backoff_base": (3.0, float),
     "qos_backoff_max": (15.0, float),

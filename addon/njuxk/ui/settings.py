@@ -11,12 +11,12 @@
 - 分组一「新建任务默认值」：新建任务卡片的初始参数
   （默认开启定时开始 / 随机延迟区间 / 每轮最大尝试次数）；
 - 分组二「调度器」：调度器运行参数
-  （并发线程数 / 最小请求间隔 / QoS 退避基数与上限）。
+  （最小请求间隔 / QoS 退避基数与上限）。
 
 生效时机（写入 MANUAL_TEST.md 的口径）：
 - 「新建任务默认值」在**下一张新建任务卡片**上生效（既有卡片不受影响）；
-- ``min_interval`` / ``max_workers`` / ``qos_backoff_*`` 在**下次任务启动**
-  （调度器重新装配/读配置）时生效。
+- ``min_interval`` / ``qos_backoff_*`` 保存后**即时生效**
+  （``configSaved`` → ``scheduler.reload_config``，无需重启插件）。
 
 行为约定：
 - 打开时从 ``state.load_scheduler_config`` 读取现值填充，**不做任何网络请求**；
@@ -78,7 +78,7 @@ def _parse_int(text, lo: int, hi: int):
 class SettingsDialog(MessageBoxBase):
     """全局默认调度配置设置弹窗（两个分组，键名行 + 右侧控件）。"""
 
-    #: 配置保存成功（落盘后发出）——装配层据此让调度器**即时重载**并发/限速参数
+    #: 配置保存成功（落盘后发出）——装配层据此让调度器**即时重载**限速/QoS 参数
     configSaved = Signal()
 
     #: 弹窗固定宽度（照 CourseInfoDialog.WIDTH 范式；两列行布局 560 足够）
@@ -95,7 +95,6 @@ class SettingsDialog(MessageBoxBase):
 
     # 分组二「调度器」
     _SCHEDULER_GROUP = [
-        ("int", "max_workers", "并发线程数", (1, 16)),
         ("float", "min_interval", "最小请求间隔（秒）", (0.05, 10.0, 2)),
         ("float", "qos_backoff_base", "QoS 退避基数（秒）", (0.0, 120.0, 2)),
         ("float", "qos_backoff_max", "QoS 退避上限（秒）", (0.0, 600.0, 2)),
@@ -246,7 +245,7 @@ class SettingsDialog(MessageBoxBase):
             return False
         if self._setting is not None:
             state.save_scheduler_config(self._setting, cfg)
-        # 通知装配层让调度器即时重载（并发/最小间隔/QoS 退避立即生效）
+        # 通知装配层让调度器即时重载（最小间隔/QoS 退避立即生效）
         self.configSaved.emit()
         self._popup(
             InfoBarIcon.SUCCESS,

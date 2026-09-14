@@ -645,6 +645,9 @@ class TaskPage(QWidget):
         timedStartToggled(str, bool) —— 转发自卡片（定时开始开关切换）
         paramsChanged(str, dict)     —— 转发自卡片（延迟/重复次数改动）
         cardCountChanged(int)        —— 转发自 innerGroup（卡片数量变化）
+        startAllRequested()          —— 「一键开始」点击，由装配层启动全部可开始的任务
+            （已在跑 / 已完成的任务按卡片自身状态跳过）
+        stopAllRequested()           —— 「一键停止」点击，由装配层停止全部运行中的任务
         clearAllRequested()          —— 「一键清空」二次确认后发出，
             由装配层执行（停止全部任务 + 调度器任务表清空 + 移除全部卡片）
 
@@ -662,6 +665,8 @@ class TaskPage(QWidget):
     timedStartToggled = Signal(str, bool)
     paramsChanged = Signal(str, dict)
     cardCountChanged = Signal(int)
+    startAllRequested = Signal()
+    stopAllRequested = Signal()
     clearAllRequested = Signal()
 
     def __init__(self, setting=None, parent=None):
@@ -680,10 +685,18 @@ class TaskPage(QWidget):
         self.vBoxLayout = QVBoxLayout(self)
         apply_page_margins(self.vBoxLayout, bottom=0)
 
-        # 顶部工具行：「一键清空」（设置对话框已删除，这是清空任务的唯一入口）
+        # 顶部工具行：「一键开始 / 一键停止 / 一键清空」
         # —— 固定在页根（保持原位置：列表上方），不随列表滚动
         toolRow = QHBoxLayout()
         toolRow.addStretch(1)
+        self.startAllButton = PrimaryPushButton(FIF.PLAY, "一键开始", self)
+        self.startAllButton.setToolTip("开始所有可开始的任务（已在跑/已完成的任务跳过）")
+        self.startAllButton.clicked.connect(self._on_start_all_clicked)
+        toolRow.addWidget(self.startAllButton)
+        self.stopAllButton = PushButton(FIF.PAUSE, "一键停止", self)
+        self.stopAllButton.setToolTip("停止所有正在运行的任务")
+        self.stopAllButton.clicked.connect(self._on_stop_all_clicked)
+        toolRow.addWidget(self.stopAllButton)
         self.clearAllButton = PushButton(FIF.DELETE, "一键清空", self)
         self.clearAllButton.setToolTip("停止并移除全部任务（含运行中）")
         self.clearAllButton.clicked.connect(self._on_clear_all_clicked)
@@ -843,6 +856,22 @@ class TaskPage(QWidget):
         这里只清卡片，不逐卡发 ``taskRemoved``（避免与装配层的批量移除重复）。
         """
         self.clearCard()
+
+    # ------------------------------------------------------------------
+    # 一键开始 / 一键停止（交装配层执行，尊重各卡片自身状态）
+    # ------------------------------------------------------------------
+
+    def _on_start_all_clicked(self):
+        """「一键开始」：请求装配层启动全部可开始的任务（跳过已在跑/已完成）。"""
+        if self.count() == 0:
+            return
+        self.startAllRequested.emit()
+
+    def _on_stop_all_clicked(self):
+        """「一键停止」：请求装配层停止全部运行中的任务。"""
+        if self.count() == 0:
+            return
+        self.stopAllRequested.emit()
 
     # ------------------------------------------------------------------
     # 一键清空（二次确认后交装配层执行）

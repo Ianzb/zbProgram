@@ -1,10 +1,10 @@
-"""抢课调度器（计划 todo 15）：定时开始 / 随机延迟 / 重复次数 / 并发上限 / 令牌桶 / QoS 退避 / 失效重登。
+"""抢课调度器
 
 线程模型（对齐计划 Execution strategy）：
-- 抢课任务跑在**插件自有** ``ThreadPoolExecutor``（不用宿主池：限速与退避会
+- 抢课任务**每个任务一条独立 daemon 线程**（不限并发，不用宿主池：限速与退避会
   ``sleep`` 阻塞线程，占满宿主池会饿死其他插件）；
 - 工作线程 → UI 只经 ``pyqtSignal`` 回传，严禁直接操作 QWidget；
-- 定时开始用 ``QTimer``（50ms 心跳）在主线程倒计时，到点后提交任务。
+- 定时开始用 ``QTimer``（50ms 心跳）在主线程倒计时，到点后启动任务线程。
 
 状态机（每个转换点都明确，避免「成功后又发一次请求」或「停止后仍在跑」）：
 - ``WAITING`` → ``RUNNING``：``start()`` 提交任务，工作线程开始循环；
@@ -38,7 +38,6 @@ import logging
 import random
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, fields
 from datetime import datetime
 from typing import Any, Dict, Optional
@@ -312,18 +311,16 @@ class TaskScheduler(QObject):
         self._setting = setting
         self._program = program  # 宿主引用（可为 None，测试环境用本地兜底）
         cfg = self._load_config()
-        self._max_workers = max(1, int(cfg.get("max_workers", 3)))
         self._qos_backoff_base = float(cfg.get("qos_backoff_base", 3.0))
         self._qos_backoff_max = float(cfg.get("qos_backoff_max", 15.0))
         self._min_interval = max(0.0, float(min_interval))
-        # 插件自有线程池：限速/退避会 sleep 阻塞线程，不用宿主池
-        self._pool = ThreadPoolExecutor(
-            max_workers=self._max_workers, thread_name_prefix="nju-xk-grab"
-        )
+        # 不限并发：每个任务一条独立线程（限速/退避会 sleep 阻塞线程，不用宿主池）
         self._rate_limiter = _RateLimiter(self._min_interval)
         self._tasks: Dict[str, GrabTask] = {}
         self._stop_events: Dict[str, threading.Event] = {}
         self._submitted: Dict[str, bool] = {}
+        #: task_id → 运行任务的线程（仅用于去重/清理，不 join；线程为 daemon）
+        self._threads: Dict[str, threading.Thread] = {}
         self._timers: Dict[str, QTimer] = {}
         self._countdown_targets: Dict[str, datetime] = {}
         #: 每个任务上次已通知/记录的整秒数（50ms 心跳下避免重复刷屏）
@@ -345,8 +342,6 @@ class TaskScheduler(QObject):
 
         - ``min_interval``：立即写入令牌桶，后续请求即按新间隔限速；
         - ``qos_backoff_base`` / ``qos_backoff_max``：立即更新，下一次 QoS 退避生效；
-        - ``max_workers``：重建插件自有线程池（旧池 ``shutdown(wait=False)``，
-          在跑的任务自然跑完，新提交走新池）；
         - ``delay_*`` / ``repeat`` / ``use_timed_start``：属任务级参数，不在此处
           覆盖运行中的任务（由任务卡片 ``paramsChanged`` 即时同步）。
 
@@ -360,28 +355,11 @@ class TaskScheduler(QObject):
                 0.0, float(cfg.get("min_interval", MIN_INTERVAL))
             )
         self._rate_limiter.set_min_interval(self._min_interval)
-        desired = max(1, int(cfg.get("max_workers", 3)))
-        if desired != self._max_workers:
-            self._recreate_pool(desired)
         logger.info(
-            "调度配置已即时重载：并发=%d 最小间隔=%.2fs QoS基数=%.1fs 上限=%.1fs",
-            self._max_workers, self._min_interval,
-            self._qos_backoff_base, self._qos_backoff_max,
+            "调度配置已即时重载：最小间隔=%.2fs QoS基数=%.1fs 上限=%.1fs",
+            self._min_interval, self._qos_backoff_base, self._qos_backoff_max,
         )
         return cfg
-
-    def _recreate_pool(self, max_workers: int) -> None:
-        """重建插件自有线程池（``max_workers`` 动态调整用）。"""
-        old_pool = self._pool
-        self._max_workers = max(1, int(max_workers))
-        self._pool = ThreadPoolExecutor(
-            max_workers=self._max_workers, thread_name_prefix="nju-xk-grab"
-        )
-        if old_pool is not None:
-            try:
-                old_pool.shutdown(wait=False)
-            except Exception as e:  # noqa: BLE001 - 旧池关闭失败不影响新池
-                logger.debug("关闭旧线程池失败：%s", e)
 
     # ------------------------------------------------------------------
     # 任务表管理
@@ -442,6 +420,7 @@ class TaskScheduler(QObject):
             self._tasks.pop(key, None)
             self._stop_events.pop(key, None)
             self._submitted.pop(key, None)
+            self._threads.pop(key, None)
         self._cancel_timer(key)
         return True
 
@@ -712,7 +691,8 @@ class TaskScheduler(QObject):
             if event is not None:
                 event.set()
             self._cancel_timer(tid)
-        self._pool.shutdown(wait=False)
+        with self._lock:
+            self._threads.clear()
 
     # ------------------------------------------------------------------
     # 定时开始（QTimer 50ms 心跳）
@@ -801,9 +781,16 @@ class TaskScheduler(QObject):
     def _submit(self, task: GrabTask):
         if self._shutdown:
             return
-        # [延时1] 插件自有线程池排队：max_workers（默认 3）全忙时，任务在此等待
-        # 空闲线程，等待时间不确定。
-        self._pool.submit(self._run_task, task)
+        # 不限并发：每个任务一条独立线程（限速/退避在任务线程内 sleep，互不阻塞）
+        thread = threading.Thread(
+            target=self._run_task,
+            args=(task,),
+            name=f"nju-xk-grab-{task.task_id}",
+            daemon=True,
+        )
+        with self._lock:
+            self._threads[task.task_id] = thread
+        thread.start()
 
     def _run_task(self, task: GrabTask):
         try:
@@ -1170,6 +1157,7 @@ class TaskScheduler(QObject):
             task.state = state
             task.last_msg = msg
             self._submitted[task.task_id] = False
+            self._threads.pop(task.task_id, None)
         logger.debug(
             "置终态: tid=%s state=%s ok=%s 累计尝试=%d msg=%s",
             task.task_id, state, ok, task.attempts, msg,
