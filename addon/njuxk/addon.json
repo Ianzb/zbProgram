@@ -3,8 +3,8 @@
   "name": "南大选课",
   "author": "",
   "description": "南京大学选课平台 GUI 抢课插件",
-  "version": "0.5.0",
-  "version_code": 5,
+  "version": "0.6.0",
+  "version_code": 6,
   "api_version": 9,
   "icon": "",
   "file": "https://drive.ianzb.cn/code/zbProgram/addon/njuxk/njuxk.zip",
@@ -28,6 +28,10 @@
     "0.1.0": {
       "time": "2026年8月30日",
       "log": "首个版本。"
+    },
+    "0.6.0": {
+      "time": "2026年9月14日",
+      "log": "删除滚轮修改时间，尝试修复抢课漏洞"
     }
   },
   "packages": [
