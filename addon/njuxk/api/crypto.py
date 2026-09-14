@@ -16,46 +16,6 @@ import base64 as _b64
 import logging
 
 
-def _ensure_ctypes_util() -> None:
-    """冻结版宿主缺失标准库 ``ctypes.util`` 时注入最小替身（仅插件侧修复）。
-
-    打包后的宿主（Nuitka）未包含标准库子模块 ``ctypes.util``；而 pycryptodome
-    的 ctypes 后端在**模块导入时**执行 ``from ctypes.util import find_library``
-    （Windows + Python≥3.12 无法走 cffi 后端，见 pycryptodome ``_raw_api``），
-    于是 ``import Crypto`` 直接抛 ``ModuleNotFoundError: No module named
-    'ctypes.util'``，导致登录 / 立即报名 / 抢课全部失败。
-
-    修复方式（不改主程序）：在导入 ``Crypto`` 前把 ``ctypes.util`` 塞进
-    ``sys.modules``，让该 import 成功。Windows 上 ``load_lib`` 因
-    ``linkage.startswith("Win")`` 不会真正调用 ``find_library``（走
-    ``CDLL(绝对路径)``），替身只需存在即可，**不影响加密结果**。
-    """
-    try:
-        import ctypes.util  # noqa: F401
-        return
-    except Exception:
-        pass
-    import sys
-    import types
-
-    shim = types.ModuleType("ctypes.util")
-
-    def find_library(name):
-        # Windows 实际不会走到这里（load_lib 用绝对路径）；返回名称兜底。
-        return name
-
-    shim.find_library = find_library
-    sys.modules["ctypes.util"] = shim
-    try:
-        import ctypes
-        ctypes.util = shim
-    except Exception:
-        pass
-
-
-_ensure_ctypes_util()
-
-
 # ==================== 低层工具 ====================
 
 def _str_to_bt(s):
@@ -463,9 +423,202 @@ def encrypt_password(plain_pwd: str) -> str:
     return _b64.b64encode(hex_str.encode("utf-8")).decode("utf-8")
 
 
-# ==================== AES addParam 加密/解密 ====================
+# ==================== 纯 Python AES-128-ECB ====================
+#
+# 不使用 pycryptodome：打包版宿主未正确提供其原生扩展（先缺标准库
+# ctypes.util，后又因装到错误平台的 wheel 而找不到 _cpuid_c / _raw_ecb 等
+# .pyd），``import Crypto`` 直接失败，登录 / 立即报名 / 抢课全部报
+# 「网络异常」。addParam 只需 AES-128-ECB + PKCS7，密钥固定 16 字节，这里用
+# 纯 Python 实现，彻底摆脱原生依赖（登录用的 DES 本就是纯 Python）。
+# 实现为标准 AES，用抓包 #44 的真实密文锁定（见 tests/test_crypto.py）。
 
 AES_KEY = "wHm1xj3afURghi0c"
+
+_AES_BLOCK_SIZE = 16
+
+
+def _aes_xtime(a: int) -> int:
+    """GF(2^8) 上乘 2（AES 既约多项式 0x11B）。"""
+    a <<= 1
+    if a & 0x100:
+        a ^= 0x11B
+    return a & 0xFF
+
+
+def _build_aes_tables():
+    """构建 S 盒 / 逆 S 盒 / GF(2^8) 乘法（用算法生成，避免手抄 256 项出错）。"""
+    exp = [0] * 512
+    log = [0] * 256
+    x = 1
+    for i in range(255):
+        exp[i] = x
+        log[x] = i
+        x ^= _aes_xtime(x)  # x *= 3（GF(2^8)* 的生成元）
+    for i in range(255, 512):
+        exp[i] = exp[i - 255]
+
+    def mul(a: int, b: int) -> int:
+        if a == 0 or b == 0:
+            return 0
+        return exp[log[a] + log[b]]
+
+    def rotl8(value: int, n: int) -> int:
+        return ((value << n) | (value >> (8 - n))) & 0xFF
+
+    sbox = [0] * 256
+    for i in range(256):
+        inv = 0 if i == 0 else exp[255 - log[i]]
+        v = inv
+        for _ in range(4):
+            inv = rotl8(inv, 1)
+            v ^= inv
+        sbox[i] = (v ^ 0x63) & 0xFF
+
+    inv_sbox = [0] * 256
+    for i, v in enumerate(sbox):
+        inv_sbox[v] = i
+    return sbox, inv_sbox, mul
+
+
+_AES_SBOX, _AES_INV_SBOX, _gf_mul = _build_aes_tables()
+
+_AES_RCON = [0x01]
+for _ in range(9):
+    _AES_RCON.append(_aes_xtime(_AES_RCON[-1]))
+
+
+def _aes_expand_key(key: bytes):
+    """AES-128 密钥扩展 → 44 个 4 字节轮密钥字。"""
+    if len(key) != 16:
+        raise ValueError("AES-128 需要 16 字节密钥")
+    words = [list(key[4 * i: 4 * i + 4]) for i in range(4)]
+    for i in range(4, 44):
+        temp = list(words[i - 1])
+        if i % 4 == 0:
+            temp = temp[1:] + temp[:1]  # RotWord
+            temp = [_AES_SBOX[b] for b in temp]  # SubWord
+            temp[0] ^= _AES_RCON[i // 4 - 1]
+        words.append([words[i - 4][j] ^ temp[j] for j in range(4)])
+    return words
+
+
+def _aes_add_round_key(state, words, rnd):
+    for c in range(4):
+        for r in range(4):
+            state[4 * c + r] ^= words[rnd * 4 + c][r]
+
+
+def _aes_shift_rows(state):
+    """ShiftRows（state 按列主序：索引 = 4*列 + 行）。"""
+    new = [0] * 16
+    for r in range(4):
+        for c in range(4):
+            new[4 * c + r] = state[4 * ((c + r) % 4) + r]
+    return new
+
+
+def _aes_inv_shift_rows(state):
+    new = [0] * 16
+    for r in range(4):
+        for c in range(4):
+            new[4 * c + r] = state[4 * ((c - r) % 4) + r]
+    return new
+
+
+def _aes_mix_columns(state):
+    new = [0] * 16
+    for c in range(4):
+        a = state[4 * c: 4 * c + 4]
+        new[4 * c + 0] = _gf_mul(a[0], 2) ^ _gf_mul(a[1], 3) ^ a[2] ^ a[3]
+        new[4 * c + 1] = a[0] ^ _gf_mul(a[1], 2) ^ _gf_mul(a[2], 3) ^ a[3]
+        new[4 * c + 2] = a[0] ^ a[1] ^ _gf_mul(a[2], 2) ^ _gf_mul(a[3], 3)
+        new[4 * c + 3] = _gf_mul(a[0], 3) ^ a[1] ^ a[2] ^ _gf_mul(a[3], 2)
+    return new
+
+
+def _aes_inv_mix_columns(state):
+    new = [0] * 16
+    for c in range(4):
+        a = state[4 * c: 4 * c + 4]
+        new[4 * c + 0] = (
+                _gf_mul(a[0], 14) ^ _gf_mul(a[1], 11)
+                ^ _gf_mul(a[2], 13) ^ _gf_mul(a[3], 9)
+        )
+        new[4 * c + 1] = (
+                _gf_mul(a[0], 9) ^ _gf_mul(a[1], 14)
+                ^ _gf_mul(a[2], 11) ^ _gf_mul(a[3], 13)
+        )
+        new[4 * c + 2] = (
+                _gf_mul(a[0], 13) ^ _gf_mul(a[1], 9)
+                ^ _gf_mul(a[2], 14) ^ _gf_mul(a[3], 11)
+        )
+        new[4 * c + 3] = (
+                _gf_mul(a[0], 11) ^ _gf_mul(a[1], 13)
+                ^ _gf_mul(a[2], 9) ^ _gf_mul(a[3], 14)
+        )
+    return new
+
+
+def _aes_encrypt_block(block: bytes, words) -> bytes:
+    state = list(block)
+    _aes_add_round_key(state, words, 0)
+    for rnd in range(1, 10):
+        state = [_AES_SBOX[b] for b in state]
+        state = _aes_shift_rows(state)
+        state = _aes_mix_columns(state)
+        _aes_add_round_key(state, words, rnd)
+    state = [_AES_SBOX[b] for b in state]
+    state = _aes_shift_rows(state)
+    _aes_add_round_key(state, words, 10)
+    return bytes(state)
+
+
+def _aes_decrypt_block(block: bytes, words) -> bytes:
+    state = list(block)
+    _aes_add_round_key(state, words, 10)
+    for rnd in range(9, 0, -1):
+        state = _aes_inv_shift_rows(state)
+        state = [_AES_INV_SBOX[b] for b in state]
+        _aes_add_round_key(state, words, rnd)
+        state = _aes_inv_mix_columns(state)
+    state = _aes_inv_shift_rows(state)
+    state = [_AES_INV_SBOX[b] for b in state]
+    _aes_add_round_key(state, words, 0)
+    return bytes(state)
+
+
+def _aes_ecb_encrypt(key: bytes, data: bytes) -> bytes:
+    words = _aes_expand_key(key)
+    return b"".join(
+        _aes_encrypt_block(data[i: i + _AES_BLOCK_SIZE], words)
+        for i in range(0, len(data), _AES_BLOCK_SIZE)
+    )
+
+
+def _aes_ecb_decrypt(key: bytes, data: bytes) -> bytes:
+    if len(data) % _AES_BLOCK_SIZE != 0:
+        raise ValueError("密文长度必须是 16 的倍数")
+    words = _aes_expand_key(key)
+    return b"".join(
+        _aes_decrypt_block(data[i: i + _AES_BLOCK_SIZE], words)
+        for i in range(0, len(data), _AES_BLOCK_SIZE)
+    )
+
+
+def _pkcs7_pad(data: bytes) -> bytes:
+    pad_len = _AES_BLOCK_SIZE - (len(data) % _AES_BLOCK_SIZE)
+    return data + bytes([pad_len]) * pad_len
+
+
+def _pkcs7_unpad(data: bytes) -> bytes:
+    if not data or len(data) % _AES_BLOCK_SIZE != 0:
+        raise ValueError("无效的 AES 密文长度")
+    pad_len = data[-1]
+    if pad_len < 1 or pad_len > _AES_BLOCK_SIZE:
+        raise ValueError("无效的 PKCS7 填充")
+    if data[-pad_len:] != bytes([pad_len]) * pad_len:
+        raise ValueError("无效的 PKCS7 填充")
+    return data[:-pad_len]
 
 
 def encrypt_add_param(payload_dict) -> str:
@@ -474,20 +627,16 @@ def encrypt_add_param(payload_dict) -> str:
     json.dumps(payload_dict, separators=(",", ":")) + "?timestrap={ms}"
     -> UTF-8 -> PKCS7 pad -> AES-ECB -> base64。
     """
-    import base64
     import json
     import time
-    from Crypto.Cipher import AES
-    from Crypto.Util.Padding import pad
 
     json_str = json.dumps(payload_dict, separators=(",", ":"))
     timestamp = int(time.time() * 1000)
     text_to_encrypt = f"{json_str}?timestrap={timestamp}"
 
     key_bytes = AES_KEY.encode("utf-8")
-    cipher = AES.new(key_bytes, AES.MODE_ECB)
-    padded_data = pad(text_to_encrypt.encode("utf-8"), AES.block_size)
-    return base64.b64encode(cipher.encrypt(padded_data)).decode("utf-8")
+    padded = _pkcs7_pad(text_to_encrypt.encode("utf-8"))
+    return _b64.b64encode(_aes_ecb_encrypt(key_bytes, padded)).decode("utf-8")
 
 
 def decrypt_add_param(b64_str) -> str | None:
@@ -497,17 +646,11 @@ def decrypt_add_param(b64_str) -> str | None:
     base64 解码 -> AES-ECB 解密 -> unpad -> utf-8 解码。
     任何异常（非法 base64、密文长度非 16 倍数、密钥不符等）返回 None，不抛异常。
     """
-    import base64
-    from Crypto.Cipher import AES
-    from Crypto.Util.Padding import unpad
-
     try:
-        encrypted_bytes = base64.b64decode(b64_str)
+        encrypted_bytes = _b64.b64decode(b64_str)
         key_bytes = AES_KEY.encode("utf-8")
-        cipher = AES.new(key_bytes, AES.MODE_ECB)
-        decrypted_padded = cipher.decrypt(encrypted_bytes)
-        decrypted_bytes = unpad(decrypted_padded, AES.block_size)
-        return decrypted_bytes.decode("utf-8")
+        decrypted_padded = _aes_ecb_decrypt(key_bytes, encrypted_bytes)
+        return _pkcs7_unpad(decrypted_padded).decode("utf-8")
     except Exception as e:
         # 对外契约不变：失败返回 None 不抛异常；仅留 debug 日志便于排查
         logging.debug("addParam 解密失败：%s", e)
