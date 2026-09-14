@@ -57,6 +57,18 @@ from .layout import SPACING, apply_card_margins, apply_page_margins
 from .text_select import make_selectable
 
 
+class _NoWheelTimeEdit(TimeEdit):
+    """时间选择器：忽略鼠标滚轮，避免页面滚动时误改时间。
+
+    默认的 ``QTimeEdit``（``TimeEdit`` 基类）会响应滚轮改值，任务卡片又在滚动
+    列表里，鼠标滚动很容易误触。这里直接 ``ignore()`` 滚轮事件（不 accept），
+    既不改值，事件也能继续冒泡给外层滚动区，页面照常滚动。键盘/上下按钮仍可用。
+    """
+
+    def wheelEvent(self, event):
+        event.ignore()
+
+
 class _DateTimePicker(QWidget):
     """Fluent 日期时间选择器：``CalendarPicker``（日期）+ ``TimeEdit``（时间）。
 
@@ -80,7 +92,7 @@ class _DateTimePicker(QWidget):
 
         self.datePicker = CalendarPicker(self)
         self.datePicker.setDateFormat("yyyy-MM-dd")
-        self.timeEdit = TimeEdit(self)
+        self.timeEdit = _NoWheelTimeEdit(self)
         self.timeEdit.setDisplayFormat("HH:mm:ss")
 
         layout = QHBoxLayout(self)
