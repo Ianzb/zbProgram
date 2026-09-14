@@ -146,16 +146,21 @@ class Program:
         """
         if not self.isExe:
             return
-        if zb.existPath(zb.joinPath(self.DATA_PATH, "zb.lock")):
-            with open(zb.joinPath(self.DATA_PATH, "zb.lock"), "r+", encoding="utf-8") as file:
+        lock_path = zb.joinPath(self.DATA_PATH, "zb.lock")
+        unlock_path = zb.joinPath(self.DATA_PATH, "zb.unlock")
+        if zb.existPath(lock_path):
+            with open(lock_path, "r+", encoding="utf-8") as file:
                 pid = file.read().strip()
-            if pid and pid != self.PID and "zbProgram.exe" in zb.easyCmd(f"tasklist |findstr {pid}", True) and not self.isStartup:
-                open(zb.joinPath(self.DATA_PATH, "zb.unlock"), "w").close()
-                logging.info(f"检测到重复PID {pid}，程序重复运行，自动关闭！")
+            if pid and pid != self.PID and self.MAIN_FILE_NAME in zb.easyCmd(f'tasklist /FI "PID eq {pid}" /NH', True):
+                if self.isStartup:
+                    logging.info(f"检测到重复PID {pid}，开机自启动重复触发，静默关闭！")
+                else:
+                    open(unlock_path, "w").close()
+                    logging.info(f"检测到重复PID {pid}，程序重复运行，自动关闭！")
                 self.close()
-        if zb.existPath(zb.joinPath(self.DATA_PATH, "zb.unlock")):
-            os.remove(zb.joinPath(self.DATA_PATH, "zb.unlock"))
-        with open(zb.joinPath(self.DATA_PATH, "zb.lock"), "w+", encoding="utf-8") as file:
+        if zb.existPath(unlock_path):
+            os.remove(unlock_path)
+        with open(lock_path, "w+", encoding="utf-8") as file:
             file.write(str(self.PID))
         logging.info(f"程序运行锁创建成功，PID{self.PID}！")
 
