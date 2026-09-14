@@ -41,7 +41,7 @@
   "packages": [
     "onnxruntime>=1.20.0",
     "pycryptodome>=3.19.0",
-    "cffi=2.1.1"
+    "cffi==2.1.1"
   ],
   "url": "https://drive.ianzb.cn/code/zbProgram/addon/njuxk/addon.json"
 }
