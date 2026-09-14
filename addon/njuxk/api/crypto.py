@@ -16,6 +16,46 @@ import base64 as _b64
 import logging
 
 
+def _ensure_ctypes_util() -> None:
+    """冻结版宿主缺失标准库 ``ctypes.util`` 时注入最小替身（仅插件侧修复）。
+
+    打包后的宿主（Nuitka）未包含标准库子模块 ``ctypes.util``；而 pycryptodome
+    的 ctypes 后端在**模块导入时**执行 ``from ctypes.util import find_library``
+    （Windows + Python≥3.12 无法走 cffi 后端，见 pycryptodome ``_raw_api``），
+    于是 ``import Crypto`` 直接抛 ``ModuleNotFoundError: No module named
+    'ctypes.util'``，导致登录 / 立即报名 / 抢课全部失败。
+
+    修复方式（不改主程序）：在导入 ``Crypto`` 前把 ``ctypes.util`` 塞进
+    ``sys.modules``，让该 import 成功。Windows 上 ``load_lib`` 因
+    ``linkage.startswith("Win")`` 不会真正调用 ``find_library``（走
+    ``CDLL(绝对路径)``），替身只需存在即可，**不影响加密结果**。
+    """
+    try:
+        import ctypes.util  # noqa: F401
+        return
+    except Exception:
+        pass
+    import sys
+    import types
+
+    shim = types.ModuleType("ctypes.util")
+
+    def find_library(name):
+        # Windows 实际不会走到这里（load_lib 用绝对路径）；返回名称兜底。
+        return name
+
+    shim.find_library = find_library
+    sys.modules["ctypes.util"] = shim
+    try:
+        import ctypes
+        ctypes.util = shim
+    except Exception:
+        pass
+
+
+_ensure_ctypes_util()
+
+
 # ==================== 低层工具 ====================
 
 def _str_to_bt(s):
