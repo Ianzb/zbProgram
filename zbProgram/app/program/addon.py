@@ -155,28 +155,124 @@ class AddonManager:
     def _normalize_name(self, name: str) -> str:
         return name.replace("_", "-").lower()
 
-    def _remove_installed_from_dir(self, name: str, target_dir: str):
-        """在 target_dir 下尝试删除与 name 相关的 .dist-info / .egg-info / 包目录 / 文件"""
+    def _import_name(self, package: str) -> str:
+        """发行名 → 导入名（处理 pillow→PIL / pycryptodome→Crypto 等别名）。"""
+        return self.IMPORT_ALIASES.get(package.lower(), package.replace("-", "_"))
+
+    def _find_dist_info_dir(self, target_dir: str, package: str):
+        """在 target_dir 中按**规范化发行名精确匹配**定位该包的 dist-info/egg-info。
+
+        只认「METADATA 的 Name 匹配」或「目录名以 `{normalized}-` 开头且以
+        .dist-info/.egg-info 结尾」，**绝不子串匹配**——避免装 `onnx` 时误命中
+        `onnxruntime`，也避免漏掉导入名不同的包（pillow→PIL）。找不到返回 None。
+        """
+        if not target_dir or not os.path.isdir(target_dir):
+            return None
+        normalized = self._normalize_name(package)
         try:
-            if not os.path.isdir(target_dir):
-                return
-            normalized = self._normalize_name(name)
-            for entry in os.listdir(target_dir):
-                low = entry.lower()
-                # 如果包含包名或者以包名开头，并且是 dist-info / egg-info 或包目录
-                if normalized in low:
-                    path = os.path.join(target_dir, entry)
-                    try:
-                        if os.path.isdir(path):
-                            shutil.rmtree(path)
-                            logging.info(f"删除已安装包: {path}")
-                        else:
-                            os.remove(path)
-                            logging.info(f"删除已安装文件: {path}")
-                    except Exception:
-                        logging.warning(f"删除已安装包时出错: {traceback.format_exc()}")
+            entries = os.listdir(target_dir)
         except Exception:
-            logging.warning(f"清理已安装包时出错: {traceback.format_exc()}")
+            logging.warning(f"读取已安装包目录失败：{traceback.format_exc()}")
+            return None
+        for entry in entries:
+            low = entry.lower()
+            if not (low.endswith(".dist-info") or low.endswith(".egg-info")):
+                continue
+            if low.startswith(f"{normalized}-"):
+                return os.path.join(target_dir, entry)
+            path = os.path.join(target_dir, entry)
+            name, _ver = self._read_version_from_distinfo(path)
+            if name and self._normalize_name(name) == normalized:
+                return path
+        return None
+
+    def _wheel_tags_from_distinfo(self, distinfo_path: str):
+        """读取 dist-info/WHEEL 的 ``Tag:`` 行 → ``[(py, abi, plat), ...]``。
+
+        无 WHEEL 文件返回 ``None``（表示非 wheel 安装，标签未知）。
+        """
+        wheel_file = os.path.join(distinfo_path, "WHEEL")
+        if not os.path.isfile(wheel_file):
+            return None
+        tags = []
+        try:
+            with open(wheel_file, "r", encoding="utf-8", errors="ignore") as f:
+                for line in f:
+                    if line.startswith("Tag:"):
+                        parts = line.split(":", 1)[1].strip().split("-")
+                        if len(parts) == 3:
+                            tags.append(tuple(parts))
+        except Exception:
+            logging.warning(f"读取 WHEEL 标签失败：{traceback.format_exc()}")
+            return None
+        return tags or None
+
+    def _dist_wheel_compatible(self, target_dir: str, package: str) -> bool:
+        """校验 target_dir 中已安装该包的 wheel 标签是否兼容当前解释器/平台。
+
+        - 找不到 dist-info → ``False``（未正确安装，应重装）；
+        - 有 dist-info 但无 WHEEL（源码/egg 安装）→ ``True``（不因缺标签误杀）；
+        - WHEEL 任一 ``Tag`` 命中当前 ``sys_tags()`` 兼容集 → ``True``，否则 ``False``。
+
+        这是「错误平台/解释器 wheel 残留」的最后一道闸：即使别处能导入同名模块，
+        只要 target_dir 里装的是 cp314/PyPy/macOS 等不兼容 wheel，也会被判定为
+        不兼容并触发重装。
+        """
+        distinfo = self._find_dist_info_dir(target_dir, package)
+        if distinfo is None:
+            return False
+        tags = self._wheel_tags_from_distinfo(distinfo)
+        if not tags:
+            return True
+        compatible = self._compatible_tag_set()
+        if not compatible:
+            return False
+        return any(tuple(tag) in compatible for tag in tags)
+
+    def _remove_installed_from_dir(self, name: str, target_dir: str):
+        """删除 target_dir 中属于该发行版的文件（dist-info/egg-info、导入名包目录、顶层模块文件）。
+
+        只用**精确名**匹配（规范化发行名 + 导入名），不用子串——避免装 `onnx` 时
+        误删 `onnxruntime`；同时覆盖「发行名 ≠ 导入名」的包（pillow→PIL、
+        pycryptodome→Crypto），确保旧的原生扩展（.pyd）不会残留导致重装后仍坏。
+        """
+        if not target_dir or not os.path.isdir(target_dir):
+            return
+        normalized = self._normalize_name(name)
+        import_name = self._import_name(name).lower()
+        try:
+            entries = list(os.listdir(target_dir))
+        except Exception:
+            logging.warning(f"清理已安装包时出错：{traceback.format_exc()}")
+            return
+        for entry in entries:
+            low = entry.lower()
+            if low.endswith(".dist-info") or low.endswith(".egg-info"):
+                path = os.path.join(target_dir, entry)
+                meta_name, _ver = self._read_version_from_distinfo(path)
+                matched = (
+                        low.startswith(f"{normalized}-")
+                        or (meta_name and self._normalize_name(meta_name) == normalized)
+                )
+            else:
+                # 包目录（导入名精确匹配）或顶层模块文件（导入名.py / 导入名.xxx）
+                matched = (
+                        low == import_name
+                        or low == f"{import_name}.py"
+                        or low.startswith(f"{import_name}.")
+                )
+            if not matched:
+                continue
+            path = os.path.join(target_dir, entry)
+            try:
+                if os.path.isdir(path):
+                    shutil.rmtree(path)
+                    logging.info(f"删除已安装包: {path}")
+                else:
+                    os.remove(path)
+                    logging.info(f"删除已安装文件: {path}")
+            except Exception:
+                logging.warning(f"删除已安装包时出错: {traceback.format_exc()}")
 
     def _read_version_from_distinfo(self, distinfo_path: str) -> tuple:
         """从 .dist-info 目录读取 Name 和 Version，如果找不到返回 (None, None)"""
@@ -242,38 +338,30 @@ class AddonManager:
                 package = package
                 spec = None
 
-        # 先尝试通过 import 检查是否已安装（全环境），并通过 importlib.metadata 获取版本
+        # 读取 target_dir 中该发行版的已安装版本（精确匹配；不再从任意 dist-info 猜版本）
+        target_dist = self._find_dist_info_dir(target_dir, package)
         installed_version = None
-        try:
-            # 优先使用 importlib_metadata 获取分发包版本
-            if importlib_metadata is not None:
-                try:
-                    installed_version = importlib_metadata.version(package)
-                except Exception:
-                    installed_version = None
-            # 如果没有通过 importlib_metadata 获取到，则从 target_dir 的 .dist-info 中读取
-            if installed_version is None and os.path.isdir(target_dir):
-                for entry in os.listdir(target_dir):
-                    if entry.lower().endswith(".dist-info"):
-                        dist_path = os.path.join(target_dir, entry)
-                        pkg_name, pkg_version = self._read_version_from_distinfo(dist_path)
-                        if pkg_name and pkg_version:
-                            # 规范化包名比较
-                            if pkg_name.replace("_", "-").lower() == package.replace("_", "-").lower() or \
-                                    package.replace("_", "-").lower() in entry.lower():
-                                installed_version = pkg_version
-                                break
-                    # 备选：如果目录名看起来像 package-version.dist-info，则尝试解析版本
-                    if entry.lower().endswith(".dist-info") and installed_version is None:
-                        parts = entry.rsplit("-", 2)
-                        if len(parts) >= 2 and parts[-1].endswith(".dist-info"):
-                            maybe_ver = parts[-2]
-                            # 简单验证 maybe_ver 是否像版本
-                            if maybe_ver and any(c.isdigit() for c in maybe_ver):
-                                installed_version = maybe_ver
-                                break
-        except Exception:
-            installed_version = None
+        if target_dist is not None:
+            _meta_name, meta_version = self._read_version_from_distinfo(target_dist)
+            installed_version = meta_version
+        # target_dir 没有该包时，回退全局 importlib.metadata（宿主内置/其它 sys.path）
+        if installed_version is None and importlib_metadata is not None:
+            try:
+                installed_version = importlib_metadata.version(package)
+            except Exception:
+                installed_version = None
+
+        # 兼容性闸门：target_dir 里已有该 dist 时，其 wheel 标签必须兼容当前解释器/平台
+        # （防止历史遗留的错误平台 wheel 因「别处能导入同名模块」而被永久跳过）
+        target_wheel_ok = (
+                target_dist is None
+                or self._dist_wheel_compatible(target_dir, package)
+        )
+        if not target_wheel_ok:
+            logging.warning(
+                f"包{package}在{target_dir}中的 wheel 与当前 Python "
+                f"{sys.version_info.major}.{sys.version_info.minor} 不兼容，将重新安装！"
+            )
 
         # 检查是否满足 specifier
         if spec and installed_version:
@@ -282,23 +370,25 @@ class AddonManager:
                 try:
                     v_inst = parse_version(inst_v_raw)
                     if spec.contains(v_inst, prereleases=True):
-                        # 版本满足之外还要求可导入：防止平台上装了错误 wheel（如跨平台/跨解释器）
-                        # 后版本号满足却被永久跳过的自锁问题
-                        if self._try_import(package):
+                        # 版本满足之外还要求：wheel 平台兼容 + 可导入（双保险）
+                        if target_wheel_ok and self._try_import(package):
                             logging.info(f"包{package}已安装且满足版本要求{spec}！")
                             report(f"运行库 {package} 已就绪")
                             return True
-                        logging.warning(f"包{package}版本{inst_v_raw}满足{spec}但导入失败，将移除并重新安装！")
+                        reason = "wheel 不兼容当前平台/解释器" if not target_wheel_ok else "导入失败"
+                        logging.warning(
+                            f"包{package}版本{inst_v_raw}满足{spec}但{reason}，将移除并重新安装！"
+                        )
                 except InvalidVersion:
                     # 解析失败时回退为字符串匹配
-                    if inst_v_raw in str(spec):
+                    if inst_v_raw in str(spec) and target_wheel_ok:
                         logging.info(f"包{package}已安装且满足版本要求{spec}！")
                         return True
             except Exception:
                 pass
         else:
-            # 如果没有 spec，且能 import，则认为已存在
-            if self._try_import(package):
+            # 如果没有 spec，且 wheel 兼容、能 import，则认为已存在
+            if target_wheel_ok and self._try_import(package):
                 logging.info(f"包{package}已存在！")
                 report(f"运行库 {package} 已就绪")
                 # 如果没有 spec，直接返回 True
@@ -308,10 +398,9 @@ class AddonManager:
         logging.info(f"正在安装{package}... 目标目录：{target_dir}")
         report(f"正在安装运行库 {package}...")
 
-        # 如果安装存在但不满足版本，则尝试删除 target_dir 下的相关文件，然后重新安装
-        if installed_version and spec:
-            self._remove_installed_from_dir(package, target_dir)
-            logging.info(f"检测到已安装包版本{installed_version}不满足{spec}，将尝试移除并重新安装！")
+        # 需要重装：删除 target_dir 下该包的旧文件（版本不符 / wheel 不兼容 / 导入失败）
+        self._remove_installed_from_dir(package, target_dir)
+        logging.info(f"已清理 {target_dir} 中旧的包{package}，准备重新安装")
 
         # 使用 pypi_simple 找到合适的 wheel 链接
         from pypi_simple import PyPISimple
@@ -363,6 +452,22 @@ class AddonManager:
             logging.error(f"下载包{package}失败！")
             return False
         zb.extractZip(result, target_dir, True)
+        # 解压后让 importlib 重新扫描目录（新装的包可能马上被导入）
+        try:
+            importlib.invalidate_caches()
+        except Exception:
+            pass
+        # 安装后校验：解压出的 dist-info 的 wheel 标签必须兼容当前解释器/平台
+        distinfo = self._find_dist_info_dir(target_dir, package)
+        if distinfo is None:
+            logging.warning(f"包{package}安装后未找到 dist-info，无法校验 wheel 标签！")
+        elif not self._dist_wheel_compatible(target_dir, package):
+            logging.error(
+                f"包{package}安装后校验失败：{target_dir} 中的 wheel 与当前 Python "
+                f"{sys.version_info.major}.{sys.version_info.minor} 不兼容！"
+            )
+            report(f"运行库 {package} 校验失败")
+            return False
         logging.info(f"包{package}安装成功：{candidate_url.rsplit('/', 1)[-1]}")
         report(f"运行库 {package} 安装完成")
         return True
