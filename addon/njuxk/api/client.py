@@ -130,7 +130,7 @@ class XkClient:
     def init_session(self) -> bool:
         """初始化会话：GET /（抓包 #23，取 JSESSIONID）。
 
-        失败回退 GET {APP}/*default/index.do（参考脚本行为）。
+        失败回退 GET {APP}/*default/index.do。
         两者都失败时抛出可捕获异常。
         """
         try:
@@ -284,7 +284,7 @@ class XkClient:
     def login(self, user: str, pwd: str, max_retries: int = 3) -> Tuple[bool, str]:
         """执行登录（验证码识别失败或服务端拒绝时换新验证码重试，最多 max_retries 次）。
 
-        与参考脚本 authenticator.py 一致：只在成功时 return，失败进入下一轮换新验证码重试
+        只在成功时 return，失败进入下一轮换新验证码重试
         （验证码识别本身不完美，点错位置/识别失败都应重试而非放弃）。
         例外：凭据类错误（登录名或密码不正确 / 在线人数超过上限）重试无意义，立即返回。
 

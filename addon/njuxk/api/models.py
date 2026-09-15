@@ -19,8 +19,61 @@
 from __future__ import annotations
 
 import logging
+import re
 from dataclasses import dataclass, field
 from typing import Any, Dict, List
+
+#: 上课日次中文名（下标 0~6 对应周一~周日；与 ``teachingPlace`` 文案一致）
+WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+
+#: ``teachingPlace`` 中的节次写法：``N-M节`` / ``N节``（如 ``5-6节``、``9节``）
+_PERIOD_RE = re.compile(r"(\d+)\s*(?:[-~]\s*(\d+))?\s*节")
+
+
+def parse_course_time_slots(teaching_place: Any) -> frozenset:
+    """解析 ``teachingPlace`` 文案 → ``{(日次, 节次), ...}`` 的集合。
+
+    文案形态（服务端 ``teachingPlace`` 实证）：
+
+    - ``"周一 5-6节 4-18周 仙I-102"`` —— 日次 + 节次区间 + 周次 + 地点；
+    - 多段上课时间用 ``;`` 分隔（每段各自的日次/节次/周次/地点）；
+    - 无固定时间的行解析为空集：如「自由时间 7-18周 自由地点」（无日次、
+      无节次）、「手工排课保存」等。
+
+    日次用 1~7 表示周一~周日；节次为节序号整数（``5-6节`` 展开 5、6 两节）。
+    返回 ``frozenset``：空集表示无法判定上课时间（调用方应放行、不参与
+    时间筛选/冲突判定）。
+    """
+    slots = set()
+    text = _s(teaching_place)
+    if not text:
+        return frozenset()
+    for segment in text.split(";"):
+        day = 0
+        for index, name in enumerate(WEEKDAY_NAMES, start=1):
+            if name in segment:
+                day = index
+                break
+        else:
+            if "周天" in segment:
+                day = 7
+        if not day:
+            continue
+        for start, end in _PERIOD_RE.findall(segment):
+            low = int(start)
+            high = int(end) if end else low
+            if low > high:
+                low, high = high, low
+            for period in range(low, high + 1):
+                slots.add((day, period))
+    return frozenset(slots)
+
+
+def time_slots_conflict(first: frozenset, second: frozenset) -> bool:
+    """两组上课时间槽位是否有交集（同一天同一节即冲突）。"""
+    if not first or not second:
+        return False
+    return not first.isdisjoint(second)
 
 
 def _s(value: Any) -> str:
@@ -53,8 +106,7 @@ def _kind_str(value: Any, _depth: int = 0) -> str:
 
 # 类别代码 → 中文名静态映射（teachingClassType → 类别名）。
 #
-# 来源：参考脚本 ``NJU-xk-helper/README.md`` 的「courseKind（jxblx）对照表」
-# （该表同时给出 courseKind 数字，此处只取展示用的中文名）：
+# 对照表（同时给出 courseKind 数字，此处只取展示用的中文名）：
 #
 #   | 类别            | teachingClassType | courseKind |
 #   |-----------------|-------------------|------------|
@@ -399,9 +451,7 @@ def build_course_kind_map(client, batch_limit_menu_list=None) -> Dict[str, str]:
     1. 抓包 ``#26``（sysparam.do）的 ``data.menuMap``：``GG02 → "6,7"``、
        ``ZY → "1"``、``TY → "2"``、``GG01 → "4"``、``MY → "5"``、``KZY → "12"``
        （父级 ``GG``/``TX``/``SC``/``QB`` 为 ``"-"``）；
-    2. 抓包 ``#33``（student/{code}.do）的 ``data.electiveBatchList[].limitMenuList``
-       —— 参考脚本 ``xk_favorites.py:149-187`` 与 ``tools/query_course_v2.py:43-93``
-       正是从这里取 courseKind。
+    2. 抓包 ``#33``（student/{code}.do）的 ``data.electiveBatchList[].limitMenuList``。
 
     按 3（batch 兜底）→ 2（学生信息）→ 1（sysparam）的顺序写入，后者覆盖前者，
     因此返回的是「高级优先」的合并映射。任一步抛异常（含 client 未实现该方法）

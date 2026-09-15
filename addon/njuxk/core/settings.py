@@ -30,6 +30,10 @@ DEFAULTS = {
         "repeat": 100,
         # 新建任务默认开启定时开始（2026-08-31 需求，设置页可改）
         "use_timed_start": True,
+        # 新建任务默认「直接抢课」模式（2026-09-14 需求，设置页可改）：
+        # False = 先余量检测（无名额不发抢课请求）；True = 跳过余量检测，
+        # 一直直接发送抢课请求（首次无条件申请之后每轮也直接抢）
+        "direct_grab": False,
         # 全局令牌桶最小请求间隔（秒）：设置页可改，scheduler.MIN_INTERVAL 为出厂默认
         "min_interval": 0.35,
         "qos_backoff_base": 3.0,
@@ -92,6 +96,7 @@ def _normalize_scheduler(raw) -> dict:
     for key, (default, cast) in _SCHEDULER_NUMERIC.items():
         cfg[key] = _coerce(cfg[key], default, cast)
     cfg["use_timed_start"] = _to_bool(cfg["use_timed_start"], True)
+    cfg["direct_grab"] = _to_bool(cfg.get("direct_grab"), False)
     if cfg["delay_min"] > cfg["delay_max"]:
         cfg["delay_min"], cfg["delay_max"] = cfg["delay_max"], cfg["delay_min"]
     return cfg

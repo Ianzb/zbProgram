@@ -9,7 +9,7 @@
 **禁用 TextEdit 家族**，一律 LineEdit / SwitchButton）：
 
 - 分组一「新建任务默认值」：新建任务卡片的初始参数
-  （默认开启定时开始 / 随机延迟区间 / 每轮最大尝试次数）；
+  （默认开启定时开始 / 默认直接抢课 / 随机延迟区间 / 每轮最大尝试次数）；
 - 分组二「调度器」：调度器运行参数
   （最小请求间隔 / QoS 退避基数与上限）。
 
@@ -88,6 +88,7 @@ class SettingsDialog(MessageBoxBase):
     _DEFAULTS_GROUP = [
         # (控件类型, key, 键名, validator 参数 / 说明)
         ("switch", "use_timed_start", "默认开启定时开始", None),
+        ("switch", "direct_grab", "默认直接抢课（跳过余量检测）", None),
         ("float", "delay_min", "随机延迟下限（秒）", (0.0, 3600.0, 2)),
         ("float", "delay_max", "随机延迟上限（秒）", (0.0, 3600.0, 2)),
         ("int", "repeat", "每轮最大尝试次数（0=不限）", (0, 999999)),
@@ -107,6 +108,9 @@ class SettingsDialog(MessageBoxBase):
         self._float_rows = []
         self._int_rows = []
         self._rows_by_key = {}
+        # 全部开关（key → SwitchButton）：_collect 时按 key 收集勾选态。
+        # ``_switch`` 保留为 use_timed_start 的开关（既有测试/外部引用兼容）
+        self._switches = {}
 
         self._build_ui()
         self._load()
@@ -157,7 +161,9 @@ class SettingsDialog(MessageBoxBase):
             if kind == "switch":
                 control = SwitchButton(card)
                 control.setText("")
-                self._switch = control
+                if key == "use_timed_start":
+                    self._switch = control
+                self._switches[key] = control
                 self._rows_by_key[key] = (control, kind, None, None, label)
             else:
                 control = LineEdit(card)
@@ -189,7 +195,7 @@ class SettingsDialog(MessageBoxBase):
         cfg = self._load_config()
         for key, (control, kind, lo, hi, label) in self._rows_by_key.items():
             if kind == "switch":
-                control.setChecked(bool(cfg.get(key, True)))
+                control.setChecked(bool(cfg.get(key, False)))
             elif kind == "float":
                 control.setText(f"{float(cfg.get(key, 0)):g}")
             else:
@@ -208,7 +214,8 @@ class SettingsDialog(MessageBoxBase):
             if value is None:
                 return None, f"「{label}」输入无效（合法范围 {lo} ~ {hi} 的整数）"
             cfg[key] = value
-        cfg["use_timed_start"] = bool(self._switch.isChecked())
+        for key, control in self._switches.items():
+            cfg[key] = bool(control.isChecked())
         # 区间倒置：按 get_scheduler_config 的「区间交换」语义直接交换
         if cfg["delay_min"] > cfg["delay_max"]:
             cfg["delay_min"], cfg["delay_max"] = cfg["delay_max"], cfg["delay_min"]

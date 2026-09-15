@@ -1,6 +1,6 @@
 """任务页（计划 todo 14）：任务卡片（状态/进度/参数/控制）+ 任务列表页。
 
-线程约定（对齐 ``zbProgram/app/interface/widget.py`` 的 TaskCard 范式）：
+线程约定：
 - 任务状态/进度/倒计时的更新**只经信号**（``setStatusSignal`` / ``setProgressSignal`` /
   ``setCountdownSignal``）回主线程，工作线程严禁直接操作 QWidget；
 - 本模块可在**无 zbProgram 宿主**的测试环境运行：``setting`` 经构造参数注入，
@@ -53,7 +53,7 @@ from ..core import settings as core_settings
 from ..core import state
 from ..core.scheduler import TaskState
 from .info import info_parent
-from .layout import SPACING, apply_card_margins, apply_page_margins
+from .layout import MARGIN, SPACING, apply_card_margins, apply_page_margins, apply_tool_row
 from .text_select import make_selectable
 
 
@@ -197,6 +197,8 @@ class TaskCard(zbw.CardWidget):
         # 新建卡片「定时开始」开关初始值来自全局默认配置（设置页可改）；
         # 仅影响新建卡片的初始勾选态，创建后用户可随时用开关改（切换即生效）
         self._initial_timed = bool(cfg.get("use_timed_start", True))
+        # 新建卡片「直接抢课」开关初始值同样来自全局默认配置（默认关 = 先查余量）
+        self._initial_direct = bool(cfg.get("direct_grab", False))
 
         self._build_ui()
         self._connect_signals()
@@ -228,6 +230,13 @@ class TaskCard(zbw.CardWidget):
         # 2026-08-31 需求默认 True）：此时 _connect_signals 尚未执行，
         # 不会误发 timedStartToggled 信号。
         self.timerSwitch.setChecked(getattr(self, "_initial_timed", True))
+        # 「直接抢课」开关：开 = 跳过余量检测一直直接发抢课请求；关（默认）=
+        # 先查余量、有名额才发请求。切换经 paramsChanged 即时同步调度器并落盘
+        self.directSwitch = zbw.SwitchButton(self)
+        self.directSwitch.setOnText("")
+        self.directSwitch.setOffText("")
+        self.directLabel = make_selectable(BodyLabel("直接抢课", self))
+        self.directSwitch.setChecked(getattr(self, "_initial_direct", False))
         # 开始时间：fluent 日期时间选择器（默认平台批次开始时间，可自定义）。
         # 严格校验：格式固定 yyyy-MM-dd HH:mm:ss；不早于当前、不晚于批次结束。
         self.beginTimeEdit = _DateTimePicker(self)
@@ -287,6 +296,9 @@ class TaskCard(zbw.CardWidget):
         row4.addWidget(make_selectable(BodyLabel("重复", self)))
         row4.addWidget(self.repeatEdit)
         row4.addWidget(make_selectable(BodyLabel("次（0=不限）", self)))
+        row4.addSpacing(12)
+        row4.addWidget(self.directLabel)
+        row4.addWidget(self.directSwitch)
         row4.addStretch(1)
 
         self.vBoxLayout = QVBoxLayout(self)
@@ -322,6 +334,12 @@ class TaskCard(zbw.CardWidget):
         self.timerSwitch.checkedChanged.connect(
             lambda checked: self.timedStartToggled.emit(
                 self.task_id, bool(checked)
+            )
+        )
+        # 直接抢课开关：切换即发 paramsChanged（装配层直连 scheduler.set_task_params）
+        self.directSwitch.checkedChanged.connect(
+            lambda checked: self.paramsChanged.emit(
+                self.task_id, {"direct_grab": bool(checked)}
             )
         )
 
@@ -518,7 +536,11 @@ class TaskCard(zbw.CardWidget):
         self.repeatEdit.setText(str(self._repeat))
 
     def apply_config(self, config: dict):
-        """外部注入任务级配置（延迟区间/重复次数），非法值忽略。"""
+        """外部注入任务级配置（延迟区间/重复次数/直接抢课），非法值忽略。
+
+        ``direct_grab`` 为布尔键：静默设置开关勾选态（抑制信号），用于重启
+        恢复任务时不误发 ``paramsChanged``。
+        """
         if not isinstance(config, dict):
             return
         if "delay_min" in config:
@@ -533,6 +555,12 @@ class TaskCard(zbw.CardWidget):
             v = self._parse_int(str(config["repeat"]))
             if v is not None:
                 self._repeat = v
+        if "direct_grab" in config:
+            self.directSwitch.blockSignals(True)
+            try:
+                self.directSwitch.setChecked(bool(config["direct_grab"]))
+            finally:
+                self.directSwitch.blockSignals(False)
         if self._delay_min > self._delay_max:
             self._delay_min, self._delay_max = self._delay_max, self._delay_min
         self._apply_config_to_edits()
@@ -620,6 +648,7 @@ class TaskCard(zbw.CardWidget):
             "repeat": self._repeat,
             "begin_time": self._begin_time,
             "timed": self.timerSwitch.isChecked(),
+            "direct_grab": self.directSwitch.isChecked(),
         }
 
 
@@ -681,13 +710,13 @@ class TaskPage(QWidget):
 
     def _build_ui(self):
         # 页根布局：工具行 + 任务列表滚动区（前者固定，后者滚动）。
-        # 页面级边距/间距统一取自 ui.layout（与选课页、收藏页同一套常量）
+        # 左右边距收 0：右侧滚动条贴窗口边缘（侧边距移到工具行与滚动内容上）
         self.vBoxLayout = QVBoxLayout(self)
-        apply_page_margins(self.vBoxLayout, bottom=0)
+        apply_page_margins(self.vBoxLayout, bottom=0, side=0)
 
         # 顶部工具行：「一键开始 / 一键停止 / 一键清空」
         # —— 固定在页根（保持原位置：列表上方），不随列表滚动
-        toolRow = QHBoxLayout()
+        toolRow = apply_tool_row(QHBoxLayout(), side=MARGIN)
         toolRow.addStretch(1)
         self.startAllButton = PrimaryPushButton(FIF.PLAY, "一键开始", self)
         self.startAllButton.setToolTip("开始所有可开始的任务（已在跑/已完成的任务跳过）")
@@ -705,24 +734,26 @@ class TaskPage(QWidget):
 
         # ---- 列表区：唯一纵向滚动区（顶栏固定在滚动内容之外）----
         # 用户需求「收藏和任务界面的顶栏也要固定」：范式对齐 ui/course.py /
-        # ui/settings.py（SmoothScrollArea + widgetResizable + NoFrame + 透明背景）
+        # ui/settings.py（SmoothScrollArea + widgetResizable + NoFrame + 透明背景）。
+        # 卡片高度随换行变化时滚动范围的实时跟随由 ``zbw.CardGroup`` 自带
+        # （组件库 3.6.4+ 的滚动内容尺寸同步）。
         self.taskScroll = SmoothScrollArea(self)
         self.taskScroll.setWidgetResizable(True)
         self.taskScroll.setFrameShape(QFrame.NoFrame)
         self.taskScroll.enableTransparentBackground()
 
-        # 滚动内容容器：页面边距已由 apply_page_margins 提供，这里只留少量
-        # 上下边距（顶部与固定工具行拉开一点、底部留呼吸），左右为 0
+        # 滚动内容容器：页根左右边距收 0 后，侧边距移到这里（顶部与固定工具行
+        # 拉开一点、底部留呼吸）
         inner = QWidget(self.taskScroll)
         self.taskScroll.setWidget(inner)
         # inner 必须显式透明：qfw enableTransparentBackground() 只给「当时已
         # setWidget 的内容 widget」设透明样式（本页在其之前调用 → inner 拿不到）；
         # 而宿主 FluentWindow 的 FLUENT_WINDOW qss 会层叠进页面，使 inner
         # autoFillBackground=True 并涂上系统窗口色（亮 #efefef，暗色主题下与
-        # 页面背景形成大色块）。写法对齐旧版 zbw.BasicTab（BetterScrollArea.view）。
+        # 页面背景形成大色块）。
         inner.setStyleSheet("QWidget {background-color: rgba(0,0,0,0); border: none}")
         innerLayout = QVBoxLayout(inner)
-        innerLayout.setContentsMargins(0, 4, 0, 0)
+        innerLayout.setContentsMargins(MARGIN, 4, MARGIN, 0)
         innerLayout.setSpacing(SPACING)
 
         # 任务卡片列表（在滚动内容里，自然高度不占 stretch）

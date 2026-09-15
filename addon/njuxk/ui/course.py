@@ -31,27 +31,45 @@ course_kind 补全：抓包 ``#24``（batch.do）的 ``limitMenuList`` 中 ``cou
 收藏约定：收藏状态一律来自本地收藏集（``state``），**严禁**调用服务端收藏接口
 （favorite.do / queryfavorite.do），也**严禁**读取课程响应里的 ``favorite`` 字段。
 
-刷新按钮细化（用户要求「支持只刷新课程列表而不是刷新所有」）：
-- 「刷新批次」（``refreshBatchButton``）→ 重新拉取批次列表并重建类别；
+刷新按钮（用户要求「支持只刷新课程列表而不是刷新所有」，并要求各页刷新按钮
+样式与位置统一）：
+- 「刷新批次」按钮已删除（2026-09-15 需求）：批次列表只在登录成功 / 已登录
+  启动时自动拉取，加载期间禁用批次下拉防连点；
 - 「刷新课程」（``refreshCoursesButton``）→ **只**重新查询当前类别的第 1 页，
-  不重拉批次、不重建类别、不动收藏。两者刷新期间都禁用自身防连点。
+  不重拉批次、不重建类别、不动收藏；刷新期间禁用自身防连点。样式统一为
+  ``ToolButton(FIF.SYNC)``（纯图标），位置统一在各页工具行**最右**。
 
 校区筛选（``campusCombo``）：选项从**已加载课程**的 ``campus_name`` 去重生成，
 加一项「全部校区」（默认）。切换只在客户端过滤 ``self._loaded_courses`` 后重新
 渲染卡片，**不发任何请求**；切换类别/搜索时保留筛选值；筛选后为空显示
 「当前筛选条件下暂无课程」。
 
+上课时间筛选（``dayCombo`` / ``periodCombo``）与「隐藏时间冲突」
+（``hideConflictSwitch``）：与校区筛选同一套客户端过滤机制（见
+``_filtered_courses``）。日次/节次可单独或叠加使用——课程任一上课时间段
+（``teachingPlace`` 按 ``;`` 分段解析，见 :func:`models.parse_course_time_slots`）
+命中即显示；「隐藏时间冲突」把课程与「我的课程」（当前批次已选中）的时间槽位
+求交集，有交集的不显示，开启时自动在工作线程拉取一次已选课程，切换批次后
+自动重新拉取。无法解析上课时间的课程一律不参与时间判定、始终显示。
+
 固定顶栏（用户要求「选课页面的顶栏要固定，不随页面滚动」）：工具行与类别区
 固定在页根布局，**只有**课程卡片列表在页内唯一的纵向滚动区（``cardScroll``）
 里滚动；本页因此不再继承 ``zbw.BasicTab``（其整页即滚动区），改为普通
 ``QWidget``（详见 ``CoursePage`` 类注释与 ``ui/cards.py`` 的挂载标记约定）。
 
-布局紧凑（用户要求「不要一个组件一行」）：批次下拉、刷新批次、搜索框、校区
+布局紧凑（用户要求「不要一个组件一行」）：批次下拉、同步评价、搜索框、校区
 筛选、刷新课程全部塞进**同一个工具行**；「刷新课程」放在工具行**最右**（与
-搜索/校区同侧），与「刷新批次」之间隔着可伸缩的搜索框，两个刷新不会并排紧挨
-（防误点）。批次下拉限宽（最大 260px）；类别 ``SegmentedWidget`` 强制最小宽度
-并放进**横向滚动容器**（qfluentwidgets ``ScrollArea``，fluent 细滚动条 +
-透明背景），类别再多也不撑宽窗口。
+搜索/校区同侧，样式与位置与收藏页/结果页的刷新按钮统一）。批次下拉限宽（最大
+260px）；类别 ``SegmentedWidget`` 强制最小宽度并放进**横向滚动容器**（
+qfluentwidgets ``ScrollArea``，fluent 细滚动条 + 透明背景），类别再多也不撑宽窗口。
+
+课程卡片自动换行（用户要求「窗口小时长信息不把卡片顶得比界面宽」）：课程名 /
+教师 / 时间地点 / 校区与容量等文本标签全部 ``setWordWrap(True)``，窗口变窄时
+换行增高而不是撑出横向滚动（详见 ``ui/cards.py`` CourseCard）。
+
+滚动高度实时跟随（用户实测「卡片因换行变高后滚动区域不会实时跟随」）：
+由 ``zbw.CardGroup`` 组件库实现（3.6.4+ 的滚动内容尺寸同步），卡片列表随
+换行/增删变高变矮后，所在滚动区的滚动范围立即跟随。
 """
 from __future__ import annotations
 
@@ -70,8 +88,11 @@ from qtpy.QtWidgets import (
 
 from qfluentwidgets import (
     BodyLabel,
+    CheckBox,
     ComboBox,
     FluentIcon as FIF,
+    InfoBar,
+    InfoBarPosition,
     PushButton,
     ScrollArea,
     SmoothScrollArea,
@@ -85,15 +106,18 @@ from ..api.client import XkClient
 from ..core import search as core_search
 from ..core import state
 from .cards import CourseCard
+from .info import info_parent
 from .layout import (
     BATCH_COMBO_MAX_WIDTH,
     BATCH_COMBO_MIN_WIDTH,
     CATEGORY_MIN_WIDTH,
+    MARGIN,
     SEARCH_MIN_WIDTH,
     SPACING,
     apply_page_margins,
     apply_tool_row,
 )
+from .loading import hide_list_loading, show_list_loading
 from .login import _host_program, _host_setting
 from .text_select import make_selectable
 
@@ -101,6 +125,12 @@ from .text_select import make_selectable
 LOADING_WID = "__loading__"
 #: 校区筛选的「全部校区」选项（userData 为空串，表示不过滤）
 ALL_CAMPUSES = "全部校区"
+#: 上课日次筛选的「不限」选项（userData 为 0，表示不按日次过滤）
+ALL_DAYS = "不限"
+#: 上课节次筛选的「不限」选项（userData 为 0，表示不按节次过滤）
+ALL_PERIODS = "不限"
+#: 节次筛选下拉提供的节次上限（第 1 节 ~ 第 N 节）
+MAX_PERIOD = 14
 
 #: 类别 Tab 显示顺序（menuCode 列表，如 ``["GG02", "GG01", "ZY"]``）。
 #:
@@ -182,6 +212,10 @@ class CoursePage(QWidget):
     _loadError = Signal(object)
     _reloginReady = Signal(bool, str)
     _courseKindMapReady = Signal(object)
+    #: 已选课程时间拉取结果：(batch_code, courseResult 行列表)
+    _selectedTimesReady = Signal(object)
+    #: 已选课程时间拉取失败（错误消息）
+    _selectedTimesError = Signal(str)
 
     def __init__(self, parent=None, client=None, setting=None, program=None,
                  ratings=None):
@@ -203,8 +237,6 @@ class CoursePage(QWidget):
         self._load_seq = 0
         self._course_kind_seq = 0
         self._relogin_attempted = False
-        self._loading_card = None
-        self._loading_container = None
         # menu_code → course_kind 映射；None = 尚未拉取（首次需在工作线程取）
         self._course_kind_map = None
         # 当前类别/搜索下已加载的全部课程（校区筛选在这份列表上做**客户端过滤**，
@@ -212,6 +244,15 @@ class CoursePage(QWidget):
         self._loaded_courses = []
         # 当前校区筛选值（空串 = 全部校区）
         self._campus_filter = ""
+        # 上课时间筛选值（0 = 不限；日次 1~7 表示周一~周日，节次为节序号）
+        self._day_filter = 0
+        self._period_filter = 0
+        # 「隐藏时间冲突」开关与已选课程时间槽位：
+        # ``None`` = 尚未拉取（开启开关或切批次后首次拉取）；
+        # ``frozenset()`` = 已拉取但无可解析时间（不隐藏任何课程）
+        self._hide_conflicts = False
+        self._selected_time_slots = None
+        self._fetching_selected_times = False
 
         self._build_ui()
         self._connect_signals()
@@ -253,17 +294,19 @@ class CoursePage(QWidget):
     # ------------------------------------------------------------------
 
     def _build_ui(self):
-        # 页根布局：工具行 + 类别区 + 卡片滚动区（前三者/前者固定，最后者滚动）
+        # 页根布局：工具行 + 类别区 + 卡片滚动区（前三者/前者固定，最后者滚动）。
+        # 左右边距收 0：右侧滚动条贴窗口边缘（侧边距移到工具行与滚动内容上）
         self.vBoxLayout = QVBoxLayout(self)
-        apply_page_margins(self.vBoxLayout, bottom=0)
+        apply_page_margins(self.vBoxLayout, bottom=0, side=0)
 
-        # ---- 工具行：批次下拉 + 刷新批次 + 搜索 + 校区 + 刷新课程（同一行）----
+        # ---- 工具行：批次下拉 + 同步评价 + 搜索 + 校区 + 刷新课程（同一行）----
         # 需求「不要一个组件一行」：此前批次下拉、刷新、搜索各占一行，纵向空间被
         # 吃掉大半。这里全部塞进一个 QHBoxLayout，只有搜索框可伸缩（stretch=1），
         # 其余控件都是固定/最小宽度，窗口变窄时先压缩搜索框。
-        # 「刷新课程」放最右（与搜索/校区同侧），与「刷新批次」之间隔着可伸缩的
-        # 搜索框 —— 两个刷新不会并排紧挨，防止误点（用户实测反馈）。
-        toolRow = apply_tool_row(QHBoxLayout())
+        # 「刷新课程」放最右（样式 ToolButton(FIF.SYNC)，与收藏页/结果页刷新
+        # 按钮统一）；「刷新批次」按钮已删除（批次只在登录/启动时自动拉取）。
+        # 工具行左右边距 = MARGIN：页根边距收 0 后由工具行自己保持缩进
+        toolRow = apply_tool_row(QHBoxLayout(), side=MARGIN)
 
         self.batchCombo = ComboBox(self)
         # 限宽：长批次名（「【老生】2026年秋季课程补选」）不能把整行撑满
@@ -273,11 +316,9 @@ class CoursePage(QWidget):
             QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed
         )
 
-        self.refreshBatchButton = ToolButton(FIF.SYNC, self)
-        self.refreshBatchButton.setToolTip(
-            "刷新批次：重新拉取选课活动（批次）列表，并重建课程类别"
-        )
-        self.refreshCoursesButton = ToolButton(FIF.UPDATE, self)
+        # 「刷新课程」放最右（与搜索/校区同侧），样式为 ToolButton(FIF.SYNC)，
+        # 与收藏页「刷新占用」/结果页「刷新」统一（用户要求统一各页刷新按钮）
+        self.refreshCoursesButton = ToolButton(FIF.SYNC, self)
         self.refreshCoursesButton.setToolTip(
             "刷新课程：只重新查询当前类别的第 1 页课程，"
             "不重新拉取批次、不重建类别、不影响收藏"
@@ -296,14 +337,48 @@ class CoursePage(QWidget):
 
         self.campusCombo = ComboBox(self)
         self.campusCombo.setToolTip("按校区筛选当前已加载的课程（不发请求）")
-        self.campusCombo.setMinimumWidth(110)
+        self.campusCombo.setMinimumWidth(90)
         self.campusCombo.addItem(ALL_CAMPUSES, userData="")
 
+        # 上课时间筛选（日次 + 节次）：纯客户端过滤，与校区筛选同机制。
+        # 只显示「任一上课时间段命中所选日次与节次」的课程；两个条件可叠加，
+        # 「不限」表示该维度不筛选。无法解析上课时间的课程（如「自由时间」）
+        # 不受时间筛选影响，始终显示。
+        self.dayCombo = ComboBox(self)
+        self.dayCombo.setToolTip(
+            "按上课日次筛选：只显示在所选星期几有课的课程（客户端过滤，不发请求）。\n"
+            "与「节次」筛选可叠加；选「不限日次」则不按日次过滤。"
+        )
+        self.dayCombo.addItem(ALL_DAYS, userData=0)
+        for index, name in enumerate(models.WEEKDAY_NAMES, start=1):
+            self.dayCombo.addItem(name, userData=index)
+
+        self.periodCombo = ComboBox(self)
+        self.periodCombo.setToolTip(
+            "按上课节次筛选：只显示在所选节次有课的课程（客户端过滤，不发请求）。\n"
+            "与「日次」筛选可叠加；选「不限节次」则不按节次过滤。"
+        )
+        self.periodCombo.addItem(ALL_PERIODS, userData=0)
+        for period in range(1, MAX_PERIOD + 1):
+            self.periodCombo.addItem(f"第{period}节", userData=period)
+
+        # 隐藏冲突：与「我的课程」（当前批次已选中的课）按 日次+节次 求交集，
+        # 有交集的课程不显示。开启时自动在工作线程拉取一次已选课程列表。
+        # 文案刻意简短（工具行地板宽度要压住），完整语义放 tooltip。
+        self.hideConflictSwitch = CheckBox("隐藏冲突", self)
+        self.hideConflictSwitch.setToolTip(
+            "隐藏时间冲突：开启后不显示与已选课程上课时间重复的课程。\n"
+            "与「我的课程」中已选课程的 日次+节次 求交集判定（开启时自动拉取当前批次的已选课程）；\n"
+            "无法解析上课时间的课程（如「自由时间」）不参与判定，始终显示。"
+        )
+
         toolRow.addWidget(self.batchCombo)
-        toolRow.addWidget(self.refreshBatchButton)
         toolRow.addWidget(self.ratingsButton)
         toolRow.addWidget(self.searchEdit, 1)
         toolRow.addWidget(self.campusCombo)
+        toolRow.addWidget(self.dayCombo)
+        toolRow.addWidget(self.periodCombo)
+        toolRow.addWidget(self.hideConflictSwitch)
         toolRow.addWidget(self.refreshCoursesButton)
         self.vBoxLayout.addLayout(toolRow)
 
@@ -322,8 +397,13 @@ class CoursePage(QWidget):
         categoryLayout = QHBoxLayout(self.categoryContainer)
         categoryLayout.setContentsMargins(0, 0, 0, 0)
         categoryLayout.setSpacing(0)
-        categoryLayout.setAlignment(Qt.AlignmentFlag.AlignLeft)
-        categoryLayout.addWidget(self.categoryPivot)
+        # **顶对齐**（关键）：类别项保持自身自然高度，滚动区底部预留的覆盖带
+        # 留给横向滚动条；若不加 AlignTop，布局会把类别项纵向拉满容器，fluent
+        # 覆盖条仍会压在类别项底部（用户实测「横向滚动条出现时挤压组件」）。
+        categoryLayout.setAlignment(
+            Qt.AlignmentFlag.AlignTop | Qt.AlignmentFlag.AlignLeft
+        )
+        categoryLayout.addWidget(self.categoryPivot, 0, Qt.AlignmentFlag.AlignTop)
         self.categoryContainer.setMinimumWidth(CATEGORY_MIN_WIDTH)
 
         # **必须用 qfluentwidgets ScrollArea + setWidgetResizable(True)**（用户
@@ -345,8 +425,9 @@ class CoursePage(QWidget):
         self.categoryScroll.setSizePolicy(
             QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed
         )
-        # delegate 接管了 setXxxScrollBarPolicy：原生滚动条一律 AlwaysOff，
-        # fluent 覆盖条按 AsNeeded 语义显隐（范围 maximum > 0 时可见）
+        # 原生滚动条策略保持 AsNeeded：fluent 委托会把它接管为 AlwaysOff +
+        # 自绘覆盖条（overlay，不占视口高度）；显式设 AlwaysOff 会连范围计算
+        # 一起关闭，覆盖条将永远失效
         self.categoryScroll.setHorizontalScrollBarPolicy(
             Qt.ScrollBarPolicy.ScrollBarAsNeeded
         )
@@ -355,41 +436,41 @@ class CoursePage(QWidget):
         )
         # 透明背景（滚动区与内容 widget 各设一条样式，等价于此前手写的两条）
         self.categoryScroll.enableTransparentBackground()
-        # 横向滚动范围变化 → 重算行高：fluent 覆盖条出现时行高要预留它的
-        # 覆盖带高度，否则覆盖条压在类别项底部（点击热区被盖掉一条）。
-        # 原生 QScrollBar 仍是范围模型（delegate 的覆盖条只是它的自绘视图），
-        # rangeChanged 照常发出；尺寸不变时 setFixedHeight 是空操作，不会循环。
-        self.categoryScroll.horizontalScrollBar().rangeChanged.connect(
-            lambda *_: self._sync_category_size()
-        )
         # QScrollArea 的 minimumSizeHint 恒为 (68, 68)，会把行高撑到 68px；
         # 按类别控件实际高度锁死，避免类别区占掉半屏
         self._sync_category_size()
-        self.vBoxLayout.addWidget(self.categoryScroll)
+        # 类别区与工具行一样是**顶部组件**：页根边距收 0 后由本行自己保持
+        # 左右缩进（与工具行 / 卡片缩进一致），外观与迁移前不变
+        categoryRow = QHBoxLayout()
+        categoryRow.setContentsMargins(MARGIN, 0, MARGIN, 0)
+        categoryRow.setSpacing(0)
+        categoryRow.addWidget(self.categoryScroll)
+        self.vBoxLayout.addLayout(categoryRow)
 
         # ---- 卡片区：唯一纵向滚动区（顶栏/类别区固定在滚动内容之外）----
         # 用户需求「选课页面的顶栏要固定，不随页面滚动」：此前整页继承
-        # zbw.BasicTab（BetterScrollArea），工具行/类别区在滚动内容里跟着卡片
-        # 滚走。现在只有课程列表在 cardScroll 里滚动，范式对齐 ui/settings.py
+        # zbw.BasicTab（其整页即滚动区），工具行/类别区跟着卡片滚走。现在只有
+        # 课程列表在 cardScroll 里滚动，范式对齐 ui/settings.py
         # （SmoothScrollArea + widgetResizable + NoFrame + 透明背景）。
+        # 卡片高度随换行变化时滚动范围的实时跟随由 ``zbw.CardGroup`` 自带
+        # （组件库 3.6.4+ 的滚动内容尺寸同步，见 zbWidgetLib）。
         self.cardScroll = SmoothScrollArea(self)
         self.cardScroll.setWidgetResizable(True)
         self.cardScroll.setFrameShape(QFrame.NoFrame)
         self.cardScroll.enableTransparentBackground()
 
-        # 滚动内容容器：页面边距已由 apply_page_margins 提供，这里只留
-        # 少量上下边距（顶部与固定顶栏拉开一点、底部给加载更多按钮留呼吸），
-        # 左右为 0 —— 不再叠一层大边距
+        # 滚动内容容器：页面根布局左右边距收为 0（右侧滚动条贴窗口边缘），
+        # 侧边距移到这里 —— 卡片缩进保持不变，滚动条不再压在卡片上
         inner = QWidget(self.cardScroll)
         self.cardScroll.setWidget(inner)
         # inner 必须显式透明：qfw enableTransparentBackground() 只给「当时已
         # setWidget 的内容 widget」设透明样式（本页在其之前调用 → inner 拿不到）；
         # 而宿主 FluentWindow 的 FLUENT_WINDOW qss 会层叠进页面，使 inner
         # autoFillBackground=True 并涂上系统窗口色（亮 #efefef，暗色主题下与
-        # 页面背景形成大色块）。写法对齐旧版 zbw.BasicTab（BetterScrollArea.view）。
+        # 页面背景形成大色块）。
         inner.setStyleSheet("QWidget {background-color: rgba(0,0,0,0); border: none}")
         innerLayout = QVBoxLayout(inner)
-        innerLayout.setContentsMargins(0, 4, 0, 0)
+        innerLayout.setContentsMargins(MARGIN, 4, MARGIN, 0)
         innerLayout.setSpacing(SPACING)
 
         # 列表区：CardGroup + 空结果 + 加载更多（全在滚动内容里）
@@ -430,8 +511,10 @@ class CoursePage(QWidget):
            时机（内容 sizeHint 事后才变有效）就永远不出横向滚动条，末尾类别
            不可达 —— 所以内容最小尺寸要**显式**设到 container 上（实测
            widgetResizable 会尊重 ``widget.minimumSize()``）。
-        横向 fluent 覆盖条可见时把它的覆盖带高度一并计入行高（覆盖条贴滚动区
-        底边，不预留会压住类别项底部），类别增减后重建时再调一次即可。
+        行高**恒定预留** fluent 覆盖条的覆盖带高度，且类别项在容器内**顶对齐**
+        （见 ``_build_ui`` 的 AlignTop）：覆盖条落在类别项下方的预留带内、位于
+        类别组件本体之外，既不覆盖类别项也不引起行高跳变（此前只预留高度但
+        类别项被纵向拉满容器，覆盖条仍压在类别项底部）。
         """
         items = list(self.categoryPivot.items.values())
         if not items:
@@ -441,23 +524,21 @@ class CoursePage(QWidget):
         if width <= 0 or height <= 0:
             return
         self.categoryContainer.setMinimumSize(width, height)
-        # 横向滚动条可见性由 QAbstractScrollArea 的布局过程**事后**应用，
-        # rangeChanged 回调里 isVisible() 还是旧值；AsNeeded 策略下
-        # 「maximum > 0 ⟺ 可见」且 maximum 已同步更新，用它判断才可靠
-        if self.categoryScroll.horizontalScrollBar().maximum() > 0:
-            # fluent 覆盖条（delegate 自绘）高 12px、贴滚动区底边
-            # （y = H-13），预留 13px 让类别项完整露在覆盖带之上
-            height += self.categoryScroll.scrollDelagate.hScrollBar.height() + 1
+        # fluent 覆盖条（delegate 自绘）高 12px、贴滚动区底边，常驻预留其高度，
+        # 覆盖条始终落在类别项下方的空白带内（类别项顶对齐）
+        height += self.categoryScroll.scrollDelagate.hScrollBar.height() + 1
         self.categoryScroll.setFixedHeight(
             height + 2 * self.categoryScroll.frameWidth()
         )
 
     def _connect_signals(self):
         self.batchCombo.currentIndexChanged.connect(self._on_batch_changed)
-        self.refreshBatchButton.clicked.connect(self.load_batches)
         self.refreshCoursesButton.clicked.connect(self.refresh_courses)
         self.ratingsButton.clicked.connect(self.ratingsSyncRequested.emit)
         self.campusCombo.currentIndexChanged.connect(self._on_campus_changed)
+        self.dayCombo.currentIndexChanged.connect(self._on_time_filter_changed)
+        self.periodCombo.currentIndexChanged.connect(self._on_time_filter_changed)
+        self.hideConflictSwitch.toggled.connect(self._on_conflict_toggled)
         self.categoryPivot.currentItemChanged.connect(self._on_category_changed)
         self.searchEdit.searchSignal.connect(self._on_search)
         self.searchEdit.returnPressed.connect(
@@ -470,6 +551,8 @@ class CoursePage(QWidget):
         self._loadError.connect(self._on_load_error)
         self._reloginReady.connect(self._on_relogin_ready)
         self._courseKindMapReady.connect(self._on_course_kind_map_ready)
+        self._selectedTimesReady.connect(self._on_selected_times_ready)
+        self._selectedTimesError.connect(self._on_selected_times_error)
 
     # ------------------------------------------------------------------
     # 登录态
@@ -538,9 +621,12 @@ class CoursePage(QWidget):
     # ------------------------------------------------------------------
 
     def load_batches(self):
-        """拉取批次列表（登录成功 / 已登录启动 / 手动「刷新批次」共用入口）。"""
-        # 刷新期间禁用自身防连点（_on_batches_ready / _on_load_error 里恢复）
-        self.refreshBatchButton.setEnabled(False)
+        """拉取批次列表（登录成功 / 已登录启动共用入口）。
+
+        「刷新批次」按钮已按用户要求删除（各页刷新按钮统一为刷新课程），
+        防连点改为加载期间禁用批次下拉（_on_batches_ready / _on_load_error 恢复）。
+        """
+        self.batchCombo.setEnabled(False)
         self._thread_pool().submit(self._fetch_batches_worker)
 
     def _fetch_batches_worker(self):
@@ -553,7 +639,7 @@ class CoursePage(QWidget):
             self._loadError.emit((None, f"获取批次失败：{e}"))
 
     def _on_batches_ready(self, raw_batches):
-        self.refreshBatchButton.setEnabled(True)
+        self.batchCombo.setEnabled(True)
         self._batches = [
             models.parse_batch(b) for b in raw_batches if isinstance(b, dict)
         ]
@@ -603,6 +689,10 @@ class CoursePage(QWidget):
             return
         batch = self._batches[index]
         self._current_batch_code = batch.code
+        # 已选课程时间按批次拉取：切批次后缓存失效，开关开着时自动重新拉取
+        self._selected_time_slots = None
+        if self._hide_conflicts:
+            self._ensure_selected_time_slots()
         self._persist_selection()
         self._rebuild_categories(batch)
 
@@ -735,14 +825,32 @@ class CoursePage(QWidget):
         return self._campus_filter or ""
 
     def _filtered_courses(self) -> list:
-        """按当前校区筛选已加载的课程（不发请求，只在内存里过滤）。"""
+        """按当前筛选条件过滤已加载的课程（不发请求，只在内存里过滤）。
+
+        依次应用：校区 → 上课日次/节次 → 与已选课程时间冲突隐藏。
+        """
+        courses = self._loaded_courses
         campus = self._current_campus()
-        if not campus:
-            return list(self._loaded_courses)
-        return [
-            c for c in self._loaded_courses
-            if (c.campus_name or "").strip() == campus
-        ]
+        if campus:
+            courses = [
+                c for c in courses if (c.campus_name or "").strip() == campus
+            ]
+        day = self._day_filter
+        period = self._period_filter
+        if day or period:
+            courses = [
+                c for c in courses
+                if self._course_matches_time(c, day, period)
+            ]
+        if self._hide_conflicts and self._selected_time_slots:
+            courses = [
+                c for c in courses
+                if not models.time_slots_conflict(
+                    models.parse_course_time_slots(c.teaching_place),
+                    self._selected_time_slots,
+                )
+            ]
+        return list(courses)
 
     def _rebuild_campus_options(self):
         """按已加载课程重建校区选项（去重 + 「全部校区」）。
@@ -773,6 +881,96 @@ class CoursePage(QWidget):
         """切换校区：只按新条件重新渲染已加载的卡片，不发任何请求。"""
         self._campus_filter = str(self.campusCombo.itemData(index) or "")
         self._render_courses()
+
+    # ------------------------------------------------------------------
+    # 上课时间筛选 + 隐藏时间冲突（纯客户端过滤，不发课程查询请求）
+    # ------------------------------------------------------------------
+
+    def _on_time_filter_changed(self):
+        """切换日次/节次筛选：只按新条件重新渲染已加载的卡片，不发请求。"""
+        self._day_filter = int(self.dayCombo.currentData() or 0)
+        self._period_filter = int(self.periodCombo.currentData() or 0)
+        self._render_courses()
+
+    @staticmethod
+    def _course_matches_time(course, day: int, period: int) -> bool:
+        """课程是否命中「日次 + 节次」筛选。
+
+        任一上课时间段同时满足所选日次与节次即命中；无法解析上课时间的课程
+        （如「自由时间」「手工排课」）不参与判定，始终显示。
+        """
+        slots = models.parse_course_time_slots(course.teaching_place)
+        if not slots:
+            return True
+        for slot_day, slot_period in slots:
+            if day and slot_day != day:
+                continue
+            if period and slot_period != period:
+                continue
+            return True
+        return False
+
+    def _on_conflict_toggled(self, checked: bool):
+        """切换「隐藏时间冲突」：需要已选课程时间时先异步拉取再渲染。"""
+        self._hide_conflicts = bool(checked)
+        if self._hide_conflicts:
+            self._ensure_selected_time_slots()
+        self._render_courses()
+
+    def _ensure_selected_time_slots(self):
+        """确保已选课程时间槽位可用：未拉取/批次已变则在工作线程重新拉取。
+
+        拉取期间不阻塞渲染：槽位就绪前先按其余条件显示，就绪后自动重渲。
+        """
+        if self._selected_time_slots is not None or self._fetching_selected_times:
+            return
+        if not self._current_batch_code or not self.is_logged_in():
+            return
+        self._fetching_selected_times = True
+        batch_code = self._current_batch_code
+        self._thread_pool().submit(self._fetch_selected_times_worker, batch_code)
+
+    def _fetch_selected_times_worker(self, batch_code: str):
+        """工作线程：拉取「我的课程」（当前批次已选中的课），严禁操作 QWidget。"""
+        try:
+            rows = self.client.fetch_course_results(other="99", batch_code=batch_code)
+            self._selectedTimesReady.emit((batch_code, rows))
+        except Exception as e:
+            logging.error(f"获取已选课程时间失败：{traceback.format_exc()}")
+            self._selectedTimesError.emit(str(e))
+
+    def _on_selected_times_ready(self, payload):
+        """已选课程时间就绪：汇总全部时间槽位（日次+节次）并重新渲染。"""
+        batch_code, rows = payload
+        self._fetching_selected_times = False
+        if batch_code != self._current_batch_code:
+            return  # 批次已切换，过期响应丢弃（切换时会重新拉取）
+        slots = set()
+        for row in rows if isinstance(rows, list) else []:
+            if isinstance(row, dict):
+                slots |= models.parse_course_time_slots(row.get("teachingPlace"))
+        self._selected_time_slots = frozenset(slots)
+        self._render_courses()
+
+    def _on_selected_times_error(self, msg: str):
+        """拉取失败：关掉开关回退到不隐藏，并提示原因。"""
+        self._fetching_selected_times = False
+        self._selected_time_slots = None
+        self._hide_conflicts = False
+        self.hideConflictSwitch.blockSignals(True)
+        try:
+            self.hideConflictSwitch.setChecked(False)
+        finally:
+            self.hideConflictSwitch.blockSignals(False)
+        InfoBar.warning(
+            title="无法隐藏时间冲突",
+            content=f"获取已选课程失败：{msg}",
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=4000,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=info_parent(self),
+        )
 
     # ------------------------------------------------------------------
     # 课程加载（线程池 + 序号防乱序）
@@ -908,8 +1106,8 @@ class CoursePage(QWidget):
         seq, msg = payload
         if seq is not None and seq != self._load_seq:
             return
-        # 批次加载失败（seq 为 None）也要恢复刷新按钮，否则按钮永久禁用
-        self.refreshBatchButton.setEnabled(True)
+        # 批次加载失败（seq 为 None）也要恢复批次下拉，否则永久禁用
+        self.batchCombo.setEnabled(True)
         self._hide_loading()
         self.emptyLabel.setText(msg)
         self.emptyLabel.setVisible(True)
@@ -979,7 +1177,7 @@ class CoursePage(QWidget):
     def refresh_courses(self):
         """「刷新课程」：只重新查询当前类别的第 1 页。
 
-        与「刷新批次」的区别（用户明确要求拆开）：
+        与「刷新批次」（已删除的旧按钮）的区别：
         - **不**重新拉取批次列表（不发 ``fetch_batches``）；
         - **不**重建课程类别（``categoryPivot`` 保持原样，当前类别不变）；
         - **不**动本地收藏（收藏状态仍来自 ``state``，不重新计算）；
@@ -995,26 +1193,12 @@ class CoursePage(QWidget):
         self.loadMoreButton.setEnabled(False)
         self.loadMoreButton.hide()
         if reset:
-            # 重置加载：清空旧卡片并显示加载卡；翻页加载保留已有卡片
+            # 重置加载：清空旧卡片并显示统一的加载卡；翻页加载保留已有卡片
             self.cardGroup.clearCard()
-            # 加载指示器**水平居中**：CardGroup 的 addCard 用 AlignTop 插入，卡片
-            # 会靠左；这里套一层左右 stretch 的容器，让加载卡居中显示
-            self._loading_container = QWidget(self)
-            loadingLayout = QHBoxLayout(self._loading_container)
-            loadingLayout.setContentsMargins(0, 0, 0, 0)
-            loadingLayout.setSpacing(0)
-            loadingLayout.addStretch(1)
-            self._loading_card = zbw.LoadingCard(self._loading_container)
-            loadingLayout.addWidget(self._loading_card)
-            loadingLayout.addStretch(1)
-            loadingLayout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-            self.cardGroup.addCard(self._loading_container, wid=LOADING_WID)
+            show_list_loading(self.cardGroup, LOADING_WID)
 
     def _hide_loading(self):
-        if self._loading_card is not None:
-            self.cardGroup.removeCard(LOADING_WID)
-            self._loading_card = None
-            self._loading_container = None
+        hide_list_loading(self.cardGroup, LOADING_WID)
         # 刷新课程期间禁用了自身，加载结束（成功或失败）一律恢复
         self.refreshCoursesButton.setEnabled(True)
 

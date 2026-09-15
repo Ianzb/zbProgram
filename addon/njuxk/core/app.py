@@ -46,7 +46,7 @@
   任何异常都不得阻止关闭；
 - ``shutdown()`` 供 ``addonDelete`` 调用（内含退出登录）。
 
-线程约定（对齐 ``zbProgram/app/interface/widget.py`` 的信号连 UI 槽范式）：
+线程约定：
 - 调度器工作线程 → UI 只经 ``pyqtSignal`` 回主线程，严禁直接操作 QWidget；
 - 本层所有 ``_on_*`` 槽都在**主线程**执行（跨线程信号自动排队到接收者线程）；
 - 收藏纯本地（``core.state``，以 ``teaching_class_id`` 为唯一键），严禁调用
@@ -465,6 +465,7 @@ class XkApp(QObject):
                     "delay_min": task.delay_min,
                     "delay_max": task.delay_max,
                     "repeat": task.repeat,
+                    "direct_grab": task.direct_grab,
                 })
                 # 静默设置「定时开始」开关（避免恢复时误发 timedStartToggled：
                 # 此时任务尚未加入调度器）
@@ -781,6 +782,7 @@ class XkApp(QObject):
             delay_max=cfg["delay_max"],
             repeat=cfg["repeat"],
             use_timed_start=cfg["timed"],
+            direct_grab=cfg["direct_grab"],
         )
 
     def _find_course(self, teaching_class_id):
@@ -1216,6 +1218,7 @@ class XkApp(QObject):
             task.repeat = cfg["repeat"]
             task.begin_time = cfg["begin_time"]
             task.use_timed_start = cfg["timed"]
+            task.direct_grab = cfg["direct_grab"]
 
     def _on_start_all_requested(self):
         """「一键开始」：启动全部**可开始**的任务。

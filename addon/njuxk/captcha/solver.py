@@ -11,8 +11,7 @@ Changes vs v1:
   - Hungarian matching (optimal, replaces brute-force permutations)
   - Cleaner segmentation with color-distance filtering
 
-Port notes (nju-xk addon):
-  - Verbatim port of D:\\Code\\NJU-xk-helper\\lib\\captcha.py (481 lines).
+Port notes:
   - Model paths are relative to this file (captcha/models/).
   - numpy / onnxruntime / PIL are imported lazily inside _build_solver()
     so this module can be imported even when those deps are missing;

@@ -61,18 +61,25 @@ BATCH_COMBO_MAX_WIDTH = 260
 #: 课程类别控件强制最小宽度（超出部分横向滚动，不撑宽窗口）
 CATEGORY_MIN_WIDTH = 400
 #: 搜索框最小宽度（工具行里唯一可伸缩的控件，缩到这个值就不再让位）
-SEARCH_MIN_WIDTH = 180
+SEARCH_MIN_WIDTH = 150
 #: 登录卡最大宽度（MainPage 登录层里居中显示，不随窗口拉宽）
 LOGIN_CARD_MAX_WIDTH = 560
 
 
-def apply_page_margins(layout: QLayout, bottom: int = MARGIN) -> QLayout:
+def apply_page_margins(layout: QLayout, bottom: int = MARGIN,
+                       side: int = None) -> QLayout:
     """把页面级外边距与间距套到 ``layout`` 上（返回同一对象便于链式调用）。
 
     ``bottom`` 默认 ``MARGIN``；**滚动列表页**传 ``0``，使列表滚动到窗口最下方
     时不再有底部留白（需求「所有滚动页面到窗口下方的边距改成 0」）。
+
+    ``side`` 默认 ``None`` 表示 ``MARGIN``（左右边距）。**滚动列表页**传 ``0``
+    并把侧边距移到滚动内容上（需求「滚动条贴窗口边缘、卡片保持缩进」）——
+    否则滚动区的 fluent 覆盖滚动条会压在卡片上。
     """
-    layout.setContentsMargins(MARGIN, MARGIN_TOP, MARGIN, bottom)
+    if side is None:
+        side = MARGIN
+    layout.setContentsMargins(side, MARGIN_TOP, side, bottom)
     layout.setSpacing(SPACING)
     return layout
 
@@ -84,8 +91,12 @@ def apply_card_margins(layout: QLayout) -> QLayout:
     return layout
 
 
-def apply_tool_row(layout: QLayout) -> QLayout:
-    """把工具行的间距套到 ``layout`` 上（外边距为 0，由页面统一控制）。"""
-    layout.setContentsMargins(0, 0, 0, 0)
+def apply_tool_row(layout: QLayout, side: int = 0) -> QLayout:
+    """把工具行的间距套到 ``layout`` 上。
+
+    ``side`` 为左右外边距：页面根布局边距收 0（滚动条贴窗口边缘）后，
+    工具行用 ``MARGIN`` 保持与卡片的缩进一致；页面仍有根边距时传 0。
+    """
+    layout.setContentsMargins(side, 0, side, 0)
     layout.setSpacing(TOOL_SPACING)
     return layout

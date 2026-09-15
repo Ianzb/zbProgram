@@ -71,7 +71,7 @@ import logging
 import traceback
 from concurrent.futures import ThreadPoolExecutor
 
-from qtpy.QtCore import Qt, QTimer, Signal
+from qtpy.QtCore import Qt, QSize, QTimer, Signal
 from qtpy.QtGui import QFontMetrics, QKeySequence
 from qtpy.QtWidgets import (
     QAbstractItemView,
@@ -283,6 +283,30 @@ class _ScheduleTable(TableWidget):
             self._width_callback()
 
 
+class _CourseTitleLabel(StrongBodyLabel):
+    """课程标题标签：``sizeHint`` 宽度取**单行全文**宽度。
+
+    Qt 对 ``wordWrap`` 标签的 ``sizeHint`` 会按启发式压到很窄（实测全文
+    276px 的标题只报 144px）。标题行是 ``[标题 + 详细信息按钮]`` 的子布局，
+    外层还有 stretch，布局只按这个偏小的 sizeHint 给标题分配宽度 —— 卡片
+    明明还有大片空间，标题却提前换行（用户实测：标题右侧的详细信息按钮让
+    换行更早出现）。
+
+    这里让 sizeHint 反映真实单行宽度：空间足够时标题单行、按钮紧贴其右；
+    空间不足时布局仍会把标签压到 ``minimumSizeHint``（最长词宽）换行，因此
+    窄窗口下依旧不会产生横向滚动。
+    """
+
+    def sizeHint(self):
+        hint = super().sizeHint()
+        text = self.text()
+        if not text or not self.wordWrap():
+            return hint
+        fm = self.fontMetrics()
+        # +1：与 QLabel 内部换行判定的取整边界留一点余量，避免恰好等宽时折行
+        return QSize(fm.horizontalAdvance(text) + 1, fm.height())
+
+
 class CourseCard(zbw.CardWidget):
     """单门课程卡片（教学班粒度）。"""
 
@@ -328,7 +352,7 @@ class CourseCard(zbw.CardWidget):
 
         self.courseNumberLabel = make_selectable(BodyLabel(self))
         self.courseNumberLabel.setTextColor("#606060", "#d2d2d2")
-        self.courseNameLabel = make_selectable(StrongBodyLabel(self))
+        self.courseNameLabel = make_selectable(_CourseTitleLabel(self))
         self.creditLabel = make_selectable(BodyLabel(self))
         self.creditLabel.setTextColor("#606060", "#d2d2d2")
         self.teacherLabel = make_selectable(BodyLabel(self))
@@ -338,10 +362,20 @@ class CourseCard(zbw.CardWidget):
         self.probabilityLabel = make_selectable(BodyLabel(self))
         self.introLabel = make_selectable(BodyLabel(self))
         self.introLabel.setWordWrap(False)
+        # 长文本自动换行（用户要求「窗口小时卡片不能比界面宽、不要横向滚动」）：
+        # 课程名/教师/时间地点/校区容量等信息在卡片宽度不足时换行增高，而不是
+        # 把卡片最小宽度顶到超出视口。编号/学分较短，换行是为极窄窗口兜底。
+        for label in (
+                self.courseNumberLabel, self.courseNameLabel, self.creditLabel,
+                self.teacherLabel, self.placeLabel, self.campusLabel,
+                self.capacityLabel, self.probabilityLabel,
+        ):
+            label.setWordWrap(True)
 
         # 红黑榜：分数文本（按高低着色：高分绿 / 中分黄 / 低分红）与评论按钮
         # **分开显示**；匹配到评价时才显示，未匹配/未同步时一起隐藏（不占位）
         self.ratingScoreLabel = make_selectable(BodyLabel(self))
+        self.ratingScoreLabel.setWordWrap(True)
         self.ratingScoreLabel.hide()
         self.ratingButton = PushButton(FIF.MESSAGE, "评价", self)
         self.ratingButton.setToolTip("查看该课程的红黑榜评价（NJU-Hub 公共评价库）")
@@ -367,21 +401,25 @@ class CourseCard(zbw.CardWidget):
 
         # 第一行：徽标 + 编号 + [课程标题 + 紧贴其右的详细信息按钮] + 学分
         # 标题与按钮包进同一子布局（间距 4px，比行距 8px 更「贴」）；尾部
-        # stretch 把学分推回最右，标题不拉伸 → 按钮紧贴标题文字右侧
+        # stretch 把学分推回最右，标题不拉伸 → 按钮紧贴标题文字右侧。
+        # 标题标签用 _CourseTitleLabel：其 sizeHint 取单行全文宽度，否则 Qt 对
+        # wordWrap 标签压小的 sizeHint 会让标题在卡片仍有空间时提前换行（按钮
+        # 右侧的这段宽度因此不再被误算）。
+        # 全部顶对齐：编号/标题换行后各条目高度参差，顶对齐更整齐
         row1 = QHBoxLayout()
         row1.setSpacing(8)
-        row1.addWidget(self.favBadge)
-        row1.addWidget(self.chosenBadge)
-        row1.addWidget(self.courseNumberLabel)
-        row1.addWidget(self.categoryBadge)
+        row1.addWidget(self.favBadge, 0, Qt.AlignmentFlag.AlignTop)
+        row1.addWidget(self.chosenBadge, 0, Qt.AlignmentFlag.AlignTop)
+        row1.addWidget(self.courseNumberLabel, 0, Qt.AlignmentFlag.AlignTop)
+        row1.addWidget(self.categoryBadge, 0, Qt.AlignmentFlag.AlignTop)
         titleRow = QHBoxLayout()
         titleRow.setContentsMargins(0, 0, 0, 0)
         titleRow.setSpacing(4)
-        titleRow.addWidget(self.courseNameLabel)
-        titleRow.addWidget(self.infoButton)
+        titleRow.addWidget(self.courseNameLabel, 0, Qt.AlignmentFlag.AlignTop)
+        titleRow.addWidget(self.infoButton, 0, Qt.AlignmentFlag.AlignTop)
         row1.addLayout(titleRow)
         row1.addStretch(1)
-        row1.addWidget(self.creditLabel)
+        row1.addWidget(self.creditLabel, 0, Qt.AlignmentFlag.AlignTop)
 
         # 第二行：教师
         row2 = QHBoxLayout()
@@ -391,14 +429,14 @@ class CourseCard(zbw.CardWidget):
         row3 = QHBoxLayout()
         row3.addWidget(self.placeLabel)
 
-        # 第四行：校区 + 已选/容量 + 选中概率
+        # 第四行：校区 + 已选/容量 + 选中概率（换行时顶对齐，高度参差更整齐）
         row4 = QHBoxLayout()
         row4.setSpacing(16)
-        row4.addWidget(self.campusLabel)
-        row4.addWidget(self.capacityLabel)
-        row4.addWidget(self.probabilityLabel)
-        row4.addWidget(self.ratingScoreLabel)
-        row4.addWidget(self.ratingButton)
+        row4.addWidget(self.campusLabel, 0, Qt.AlignmentFlag.AlignTop)
+        row4.addWidget(self.capacityLabel, 0, Qt.AlignmentFlag.AlignTop)
+        row4.addWidget(self.probabilityLabel, 0, Qt.AlignmentFlag.AlignTop)
+        row4.addWidget(self.ratingScoreLabel, 0, Qt.AlignmentFlag.AlignTop)
+        row4.addWidget(self.ratingButton, 0, Qt.AlignmentFlag.AlignTop)
         row4.addStretch(1)
 
         # 第五行：课程简介（单行省略）
@@ -415,6 +453,9 @@ class CourseCard(zbw.CardWidget):
         self.remarkLabel.setSizePolicy(
             QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Minimum
         )
+        # 显式最小高度封顶：wordWrap 标签的 minimumSizeHint 高是「全部换行后
+        # 的高度」（实测长备注 224px，纯 Qt 高估），会连带把卡片最小高度顶高
+        self.remarkLabel.setMinimumHeight(1)
         self.remarkRow = QWidget(self)
         remarkLayout = QHBoxLayout(self.remarkRow)
         remarkLayout.setContentsMargins(0, 0, 0, 0)
@@ -450,6 +491,14 @@ class CourseCard(zbw.CardWidget):
         self.hBoxLayout.addLayout(left, 1)
         self.hBoxLayout.addLayout(right)
         self._relayout_action_buttons()
+
+        # 允许卡片收缩到任意窄（2026-09-15 需求「窗口小时卡片不能比界面宽、
+        # 不要横向滚动」）：长文本已全部 wordWrap 换行，但类别徽标 / 课程号
+        # （数字不可断行）/ 按钮列等固定部件的最小宽度地板仍可能超过极窄窗口。
+        # Qt 布局中**显式 minimumSize 优先于 minimumSizeHint**，设 1px 后卡片
+        # 永远贴住视口宽度；固定部件只在极端窄窗口下被裁剪，正常宽度不受影响
+        # （preferred 尺寸不变）。任务卡片（含日期选择器）不套用此规则。
+        self.setMinimumWidth(1)
 
     def _relayout_action_buttons(self):
         """重排右侧按钮列：首个可见按钮顶对齐，剩余高度均分到按钮之间与末尾。

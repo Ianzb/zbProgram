@@ -1,6 +1,6 @@
 """抢课调度器
 
-线程模型（对齐计划 Execution strategy）：
+线程模型：
 - 抢课任务**每个任务一条独立 daemon 线程**（不限并发，不用宿主池：限速与退避会
   ``sleep`` 阻塞线程，占满宿主池会饿死其他插件）；
 - 工作线程 → UI 只经 ``pyqtSignal`` 回传，严禁直接操作 QWidget；
@@ -50,7 +50,7 @@ from . import state
 
 logger = logging.getLogger(__name__)
 
-# 与参考脚本 xk_quick.py 对齐的速率控制常量
+# 全局速率控制常量
 MIN_INTERVAL = 0.35  # 全局最小请求间隔(秒)，约 2.8 req/s
 
 # 「余量检测发现有名额」→ 发起抢课请求之间的随机等待区间（秒）。
@@ -158,6 +158,11 @@ class GrabTask:
     # 新建任务默认开启定时开始（2026-08-31 需求）：批次 begin_time 在未来 →
     # 进倒计时；已过 → start() 立即开抢（_dispatch 语义不变）
     use_timed_start: bool = True
+    #: 直接抢课模式（2026-09-14 需求）：``False``（默认）= 先余量检测——开始时
+    #: 无条件申请一次，之后每轮先查余量、有名额才发抢课请求；``True`` = 跳过
+    #: 余量检测，一直直接发送抢课请求（抽签/捡漏等无需等名额的场景）。
+    #: 任务级参数，随任务记录持久化，可经 ``set_task_params`` 即时切换。
+    direct_grab: bool = False
     #: 用户是否希望该任务运行（开始/停止意图）：start() 置 True，stop() 置 False。
     #: 与运行时 ``state`` 分离——运行中的任务被停止时，worker 可能还没把 state
     #: 落到 STOPPED，但 ``want_running`` 已即时为 False 并随任务持久化，重启恢复
@@ -218,6 +223,7 @@ class GrabTask:
             task.delay_min, task.delay_max = task.delay_max, task.delay_min
         task.repeat = _as_int(data.get("repeat"), 100)
         task.use_timed_start = _as_bool(data.get("use_timed_start"), True)
+        task.direct_grab = _as_bool(data.get("direct_grab"), False)
         task.want_running = _as_bool(data.get("want_running"), True)
         task.attempts = _as_int(data.get("attempts"), 0)
         task.seat_checks = _as_int(data.get("seat_checks"), 0)
@@ -267,7 +273,7 @@ def _as_bool(value, default: bool) -> bool:
 
 
 class _RateLimiter:
-    """简易令牌桶：保证全局请求间隔 ≥ min_interval 秒（参考 xk_quick.py）。"""
+    """简易令牌桶：保证全局请求间隔 ≥ min_interval 秒。"""
 
     def __init__(self, min_interval: float):
         self._min_interval = min_interval
@@ -613,14 +619,15 @@ class TaskScheduler(QObject):
     # 允许 set_task_params 即时更新的字段
     _UPDATABLE_PARAMS = (
         "delay_min", "delay_max", "repeat", "use_timed_start", "begin_time",
+        "direct_grab",
     )
 
     def set_task_params(self, task_id, **params) -> bool:
         """即时更新任务参数（运行中/等待中都可调，下一次尝试即生效）。
 
         支持：``delay_min`` / ``delay_max`` / ``repeat`` / ``use_timed_start`` /
-        ``begin_time``。非法值（负数、非数字）忽略；``delay_min > delay_max``
-        时自动交换。未知键忽略。任务不存在返回 False。
+        ``begin_time`` / ``direct_grab``。非法值（负数、非数字）忽略；
+        ``delay_min > delay_max`` 时自动交换。未知键忽略。任务不存在返回 False。
 
         注意：``use_timed_start`` 这里只写值；若需要「开关即时生效」的调度语义
         （进入/取消倒计时），请调用 :meth:`set_timed_start`。
@@ -678,6 +685,8 @@ class TaskScheduler(QObject):
                 return None
             return number if number >= 0 else None
         if key == "use_timed_start":
+            return bool(value)
+        if key == "direct_grab":
             return bool(value)
         if key == "begin_time":
             return "" if value is None else str(value)
@@ -808,15 +817,16 @@ class TaskScheduler(QObject):
         self._set_state(task, TaskState.RUNNING)
         logger.info(
             "任务启动: tid=%s 课程=%s 课程类型=%s 教学班类型=%s 批次码=%s "
-            "定时开始=%s 重复次数=%s",
+            "定时开始=%s 直接抢课=%s 重复次数=%s",
             tid, task.course_name or "-", task.course_kind or "-",
                  task.teaching_class_type or "-", task.batch_code or "-",
-            bool(task.use_timed_start), task.repeat,
+            bool(task.use_timed_start), bool(task.direct_grab), task.repeat,
         )
         qos_hit_count = 0
         # 开始任务时**先无条件发一次抢课申请**（跳过余量检测）：抽课（随机分配）
         # 的报名靠这一次请求完成，抢课课程也借此立即抢一次；之后进入循环按余量
-        # 检测 + 重试的抢课逻辑继续。两种模式因此共用同一套逻辑，无需预先判断。
+        # 检测 + 重试的抢课逻辑继续。``direct_grab=True``（直接抢课模式）时循环
+        # 内也跳过余量检测，一直直接发送抢课请求，两种模式共用同一套循环。
         first_attempt = True
         while True:
             # 停止检查（每次尝试前）
@@ -846,7 +856,9 @@ class TaskScheduler(QObject):
                 return
 
             before_total = task.total_requests
-            outcome, msg = self._do_attempt(task, skip_seat_check=first_attempt)
+            outcome, msg = self._do_attempt(
+                task, skip_seat_check=first_attempt or task.direct_grab,
+            )
             first_attempt = False
             if outcome not in ("stopped", "wait"):
                 task.attempts += 1
@@ -924,7 +936,8 @@ class TaskScheduler(QObject):
         （``"wait"`` = 当前无剩余名额，未发请求、不计尝试次数）。
 
         ``skip_seat_check=True`` 时跳过余量检测直接发请求 —— 用于任务开始的
-        第一次无条件申请（抽课报名靠它完成；抢课课程也借此立即抢一次）。
+        第一次无条件申请（抽课报名靠它完成；抢课课程也借此立即抢一次），以及
+        「直接抢课」模式（``direct_grab=True``）的每一次尝试。
         """
         tid = task.task_id
         attempt_no = task.attempts + 1

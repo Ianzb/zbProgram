@@ -7,15 +7,14 @@
     {"courseName": "...", "teachers": ["张三", "李四"],
      "reviews": {"nju_course_ratings": ["评价1", ...], "2021": [...], ...}}
 
-匹配规则**逐条照抄** NJU-Hub ``scripts/xk/xk_badges.js`` 的三级回退（课程名 +
-教师），保证与网页端插件结果一致：
+匹配规则为三级回退（课程名 + 教师），保证与网页端结果一致：
 
 1. Level 1：课程名与教师**精确**相等；
 2. Level 2：去空格后的课程名相等，且教师命中 DB 教师分词中的任一 token；
 3. Level 3：整行文本（课程名 + 教师）包含去空格课程名，且包含任一教师 token。
 
-打分算法逐条照抄 NJU-Hub ``red-black/app.js`` 的 ``scoreReviews``：统计评价
-原文中红/黑关键词命中数，映射到 18~98 分（仅作信息参考，不强行划分红黑榜）。
+打分算法：统计评价原文中红/黑关键词命中数，映射到 18~98 分（仅作信息参考，
+不强行划分红黑榜）。
 
 线程约定：本模块是**纯逻辑**（除 ``RatingsStore.refresh`` 调用外部注入的
 ``fetcher`` 外不发网络请求）。``fetcher`` 由装配层注入（真实为
@@ -30,7 +29,7 @@ from typing import Any, Dict, List, Optional
 
 from . import state
 
-# 红/黑关键词（逐条照抄 NJU-Hub red-black/app.js scoreReviews）
+# 红/黑关键词
 _RED_WORDS = (
     "推荐", "给分高", "给分好", "给分不错", "轻松", "简单", "事少", "好课",
     "赚到", "友好", "不卷", "舒服", "红",
@@ -40,21 +39,21 @@ _BLACK_WORDS = (
     "不负责", "地狱", "慎选", "黑",
 )
 
-#: 教师分词分隔符（NJU-Hub 用 ``[\s,，、]+``）
+#: 教师分词分隔符 ``[\s,，、]+``
 _TEACHER_SPLIT = re.compile(r"[\s,，、]+")
 
-#: 归一化时剔除的空白与标点（照抄 app.js normalize 的字符集）
+#: 归一化时剔除的空白与标点
 _NORMALIZE_STRIP = re.compile(r"[\s\u3000·•，。、“”\"'（）()【】\[\]：:、/\\_—–-]")
 
 
 def normalize(value: Any) -> str:
-    """NFKC + 小写 + 去空白/标点（与 NJU-Hub ``normalize`` 语义一致）。"""
+    """NFKC + 小写 + 去空白/标点。"""
     text = unicodedata.normalize("NFKC", str(value or ""))
     return _NORMALIZE_STRIP.sub("", text.lower()).strip()
 
 
 def score_reviews(texts: List[str]) -> int:
-    """按红/黑关键词命中数给课程打分（18~98，照抄 NJU-Hub ``scoreReviews``）。"""
+    """按红/黑关键词命中数给课程打分（18~98）。"""
     text = " ".join(texts)
     red_hits = sum(1 for word in _RED_WORDS if word in text)
     black_hits = sum(1 for word in _BLACK_WORDS if word in text)
@@ -215,7 +214,7 @@ class RatingsStore:
         return True, f"已同步 {len(self._data)} 门课程评价"
 
     # ------------------------------------------------------------------
-    # 匹配（照抄 xk_badges.js 三级回退）
+    # 匹配（三级回退）
     # ------------------------------------------------------------------
 
     def _build_index(self):

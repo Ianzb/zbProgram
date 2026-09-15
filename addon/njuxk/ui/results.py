@@ -21,7 +21,7 @@
 MainPage 页签切到本页时调 :meth:`on_shown`，置脏或从未加载过才真正 ``load_results()``
 （主线程发起，网络在工作线程，信号回主线程渲染——线程约定对齐 ``ui/course.py``）。
 
-固定顶栏（结构冻结，照抄 ``ui/course.py`` / ``ui/favorites.py`` 三页既定范式）：
+固定顶栏（三页既定范式，结构冻结）：
 工具行固定在页根，只有卡片列表在本页唯一一个纵向 ``SmoothScrollArea``
 （``resultScroll``）里滚动；``enableTransparentBackground()`` 在 ``setWidget``
 **之后**调用 + inner 显式透明样式（``ui/course.py:362`` 最新修法，两道保险）。
@@ -50,7 +50,8 @@ from ..api import models
 from ..api.client import XkClient
 from ..core import state
 from .cards import CourseCard
-from .layout import SPACING, apply_page_margins, apply_tool_row
+from .layout import MARGIN, SPACING, apply_page_margins, apply_tool_row
+from .loading import hide_list_loading, show_list_loading
 from .login import _host_program, _host_setting
 from .text_select import make_selectable
 
@@ -126,8 +127,6 @@ class CourseResultPage(QWidget):
         self._stale = True
         self._load_seq = 0
         self._loaded_courses = []
-        self._loading_card = None
-        self._loading_container = None
 
         self._build_ui()
         self._connect_signals()
@@ -164,12 +163,13 @@ class CourseResultPage(QWidget):
     # ------------------------------------------------------------------
 
     def _build_ui(self):
-        # 页根布局：工具行（固定）+ 卡片滚动区（滚动）
+        # 页根布局：工具行（固定）+ 卡片滚动区（滚动）。
+        # 左右边距收 0：右侧滚动条贴窗口边缘（侧边距移到工具行与滚动内容上）
         self.vBoxLayout = QVBoxLayout(self)
-        apply_page_margins(self.vBoxLayout, bottom=0)
+        apply_page_margins(self.vBoxLayout, bottom=0, side=0)
 
         # ---- 工具行：标题 + 计数 + 刷新 ----
-        toolRow = apply_tool_row(QHBoxLayout())
+        toolRow = apply_tool_row(QHBoxLayout(), side=MARGIN)
         self.titleLabel = StrongBodyLabel(self._title, self)
         self.countLabel = BodyLabel("", self)
         self.countLabel.setTextColor("#606060", "#d2d2d2")
@@ -184,18 +184,21 @@ class CourseResultPage(QWidget):
         self.vBoxLayout.addLayout(toolRow)
 
         # ---- 卡片区：唯一纵向滚动区（工具行固定在滚动内容之外）----
+        # 卡片高度随换行变化时滚动范围的实时跟随由 ``zbw.CardGroup`` 自带
+        # （组件库 3.6.4+ 的滚动内容尺寸同步）。
         self.resultScroll = SmoothScrollArea(self)
         self.resultScroll.setWidgetResizable(True)
         self.resultScroll.setFrameShape(QFrame.NoFrame)
         # 滚动内容容器：**先 setWidget 再 enableTransparentBackground**（qfw
         # 只给「当时已 setWidget 的内容 widget」设透明样式），inner 再显式透明
-        # 一道保险（照 ui/course.py:362 最新修法，见 test_scroll_background）
+        # 一道保险（见 test_scroll_background）。侧边距移到这里（页根收 0，
+        # 滚动条贴窗口边缘）
         inner = QWidget(self.resultScroll)
         self.resultScroll.setWidget(inner)
         self.resultScroll.enableTransparentBackground()
         inner.setStyleSheet("QWidget {background-color: rgba(0,0,0,0); border: none}")
         innerLayout = QVBoxLayout(inner)
-        innerLayout.setContentsMargins(0, 4, 0, 0)
+        innerLayout.setContentsMargins(MARGIN, 4, MARGIN, 0)
         innerLayout.setSpacing(SPACING)
 
         # 列表区：CardGroup + 空态 + 错误行（全在滚动内容里）
@@ -371,28 +374,14 @@ class CourseResultPage(QWidget):
     # ------------------------------------------------------------------
 
     def _show_loading(self):
-        """清空旧卡片并显示居中加载卡（照 course 页 _loading_card 范式）。"""
+        """清空旧卡片并显示统一的列表加载卡。"""
         self.emptyLabel.hide()
         self.errorRow.hide()
         self.cardGroup.clearCard()
-        # 加载指示器水平居中：CardGroup 的 addCard 靠左插入，套一层
-        # 左右 stretch 的容器居中显示
-        self._loading_container = QWidget(self)
-        loadingLayout = QHBoxLayout(self._loading_container)
-        loadingLayout.setContentsMargins(0, 0, 0, 0)
-        loadingLayout.setSpacing(0)
-        loadingLayout.addStretch(1)
-        self._loading_card = zbw.LoadingCard(self._loading_container)
-        loadingLayout.addWidget(self._loading_card)
-        loadingLayout.addStretch(1)
-        loadingLayout.setAlignment(Qt.AlignmentFlag.AlignHCenter)
-        self.cardGroup.addCard(self._loading_container, wid=LOADING_WID)
+        show_list_loading(self.cardGroup, LOADING_WID)
 
     def _hide_loading(self):
-        if self._loading_card is not None:
-            self.cardGroup.removeCard(LOADING_WID)
-            self._loading_card = None
-            self._loading_container = None
+        hide_list_loading(self.cardGroup, LOADING_WID)
 
     def _show_empty(self, text):
         """显示空态提示（如「请先在选课页选择批次」），不发请求。"""

@@ -1,15 +1,13 @@
 """
 选课系统加密模块（DES 密码加密 + AES addParam 加密/解密）。
 
-来源：
-- DES 部分逐字节照抄自 D:\\Code\\NJU-xk-helper\\lib\\des_encrypt.py
-  （金智前端 JS strEnc 的 Python 移植，密钥固定 ("this", "password", "is")）。
-- AES 部分语义照抄自 D:\\Code\\NJU-xk-helper\\lib\\common.py 的 encrypt_add_param
-  与 D:\\Code\\NJU-xk-helper\\tools\\course_decrypt.py 的解密逻辑。
+说明：
+- DES 密码加密：金智前端 JS strEnc 的 Python 移植，密钥固定 ("this", "password", "is")。
+- AES addParam 加密/解密：AES-128-ECB + PKCS7，密钥固定 16 字节。
 
 禁止改动置换表 / S 盒 / LOOP 数组中的任何数字：
 该实现是金智前端 JS 的逐位移植，与标准 DES 存在差异（例如 S8 第 2 行第 11 位
-参考实现特意保留 JS 原始值 11 而非标准 2），任何"修正"或"优化"都会导致与服务端
+特意保留 JS 原始值 11 而非标准 2），任何"修正"或"优化"都会导致与服务端
 加密结果不一致——密码加密错误将无法登录、addParam 错误将无法抢课。
 """
 import base64 as _b64
@@ -622,7 +620,7 @@ def _pkcs7_unpad(data: bytes) -> bytes:
 
 
 def encrypt_add_param(payload_dict) -> str:
-    """AES-ECB 加密 addParam（语义与 NJU-xk-helper/lib/common.py 一致）。
+    """AES-ECB 加密 addParam。
 
     json.dumps(payload_dict, separators=(",", ":")) + "?timestrap={ms}"
     -> UTF-8 -> PKCS7 pad -> AES-ECB -> base64。
@@ -642,7 +640,6 @@ def encrypt_add_param(payload_dict) -> str:
 def decrypt_add_param(b64_str) -> str | None:
     """解密 addParam（测试/调试用）。
 
-    语义参考 NJU-xk-helper/tools/course_decrypt.py：
     base64 解码 -> AES-ECB 解密 -> unpad -> utf-8 解码。
     任何异常（非法 base64、密文长度非 16 倍数、密钥不符等）返回 None，不抛异常。
     """

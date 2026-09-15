@@ -42,6 +42,7 @@ from qfluentwidgets import (
     PrimaryPushButton,
     PushButton,
     SmoothScrollArea,
+    ToolButton,
 )
 
 import zbWidgetLib as zbw
@@ -51,9 +52,15 @@ from ..api.client import XkClient
 from ..core import state
 from .cards import CourseCard
 from .info import info_parent
-from .layout import SPACING, apply_page_margins, apply_tool_row
+from .layout import MARGIN, SPACING, apply_page_margins, apply_tool_row
+from .loading import hide_list_loading, show_list_loading
 from .login import _host_program, _host_setting
 from .text_select import make_selectable
+
+#: 刷新占用加载卡在 ``cardGroup`` 里的占位 id
+FAVORITE_LOADING_WID = "__favorite_loading__"
+#: 刷新占用加载卡文案（与各页列表加载卡同一套样式）
+REFRESH_TEXT = "正在刷新占用..."
 
 
 class FavoritesPage(QWidget):
@@ -62,8 +69,8 @@ class FavoritesPage(QWidget):
     布局（用户要求「收藏和任务界面的顶栏也要固定」，对齐 ``ui/course.py``）：
     本页**不再**继承 ``zbw.BasicTab``（BasicTab 整页就是一个纵向滚动区，工具行
     会跟着收藏卡片一起滚走），改为普通 ``QWidget`` 页根布局 + 内部唯一一个纵向
-    ``SmoothScrollArea``（``favScroll``）—— 工具行（刷新占用 / 一键开始全部抢课 /
-    清空收藏）固定在页根，只有收藏卡片列表（cardGroup /
+    ``SmoothScrollArea``（``favScroll``）—— 工具行（一键开始全部抢课 /
+    清空收藏 / 刷新占用）固定在页根，只有收藏卡片列表（cardGroup /
     emptyLabel）在 ``favScroll`` 里滚动。``BasicTabPage.addPage`` 只要求 widget
     本身，不要求 BasicTab 类型，页签行为不变。
 
@@ -100,11 +107,10 @@ class FavoritesPage(QWidget):
         self._setting = setting
         self._program = program
         self._ratings = ratings
-        # 插件主页面（MainPage）引用：Loading 遮罩挂它（覆盖整个插件页区域，
-        # 不覆盖宿主主窗口）；MainPage 创建后经 set_main_page 注入
+        # 插件主页面（MainPage）引用：通知/弹窗挂载点，MainPage 创建后经
+        # set_main_page 注入
         self._main_page = None
         self._fallback_pool = None
-        self._loading_box = None
         self._clear_confirm_btn = None
         self._clear_cancel_btn = None
 
@@ -145,20 +151,26 @@ class FavoritesPage(QWidget):
 
     def _build_ui(self):
         # 页根布局：工具行 + 收藏列表滚动区（前者固定，后者滚动）。
-        # 边距/间距统一取自 ui.layout（与选课页、任务页、设置对话框同一套常量）
+        # 左右边距收 0：右侧滚动条贴窗口边缘（侧边距移到工具行与滚动内容上）
         self.vBoxLayout = QVBoxLayout(self)
-        apply_page_margins(self.vBoxLayout, bottom=0)
+        apply_page_margins(self.vBoxLayout, bottom=0, side=0)
 
-        # 顶部工具行：刷新占用 / 一键开始全部抢课 / 清空收藏
-        # （固定在页根，不随列表滚动）
-        toolRow = apply_tool_row(QHBoxLayout())
-        self.refreshButton = PushButton(FIF.SYNC, "刷新占用", self)
+        # 顶部工具行：一键开始全部抢课 / 清空收藏 / 刷新占用
+        # （固定在页根，不随列表滚动）。「刷新占用」样式统一为
+        # ToolButton(FIF.SYNC)（纯图标），位置统一在各页工具行最右
+        # （与选课页「刷新课程」、结果页「刷新」一致，2026-09-15 需求）
+        toolRow = apply_tool_row(QHBoxLayout(), side=MARGIN)
+        self.refreshButton = ToolButton(FIF.SYNC, self)
+        self.refreshButton.setToolTip(
+            "刷新占用：按课程号反查服务端最新占用（已选/容量/选中概率），"
+            "刷新失败保留本地快照"
+        )
         self.grabAllButton = PrimaryPushButton(FIF.PLAY, "一键开始全部抢课", self)
         self.clearButton = PushButton(FIF.DELETE, "清空收藏", self)
-        toolRow.addWidget(self.refreshButton)
         toolRow.addWidget(self.grabAllButton)
         toolRow.addStretch(1)
         toolRow.addWidget(self.clearButton)
+        toolRow.addWidget(self.refreshButton)
         self.vBoxLayout.addLayout(toolRow)
 
         # ---- 列表区：唯一纵向滚动区（顶栏固定在滚动内容之外）----
@@ -166,23 +178,25 @@ class FavoritesPage(QWidget):
         # （整页滚动），工具行跟着收藏卡片一起滚走。现在只有收藏列表在
         # favScroll 里滚动，范式对齐 ui/course.py / ui/settings.py
         # （SmoothScrollArea + widgetResizable + NoFrame + 透明背景）。
+        # 卡片高度随换行变化时滚动范围的实时跟随由 ``zbw.CardGroup`` 自带
+        # （组件库 3.6.4+ 的滚动内容尺寸同步）。
         self.favScroll = SmoothScrollArea(self)
         self.favScroll.setWidgetResizable(True)
         self.favScroll.setFrameShape(QFrame.NoFrame)
         self.favScroll.enableTransparentBackground()
 
-        # 滚动内容容器：页面边距已由 apply_page_margins 提供，这里只留少量
-        # 上下边距（顶部与固定工具行拉开一点、底部留呼吸），左右为 0
+        # 滚动内容容器：页根左右边距收 0 后，侧边距移到这里（顶部与固定工具行
+        # 拉开一点、底部留呼吸）
         inner = QWidget(self.favScroll)
         self.favScroll.setWidget(inner)
         # inner 必须显式透明：qfw enableTransparentBackground() 只给「当时已
         # setWidget 的内容 widget」设透明样式（本页在其之前调用 → inner 拿不到）；
         # 而宿主 FluentWindow 的 FLUENT_WINDOW qss 会层叠进页面，使 inner
         # autoFillBackground=True 并涂上系统窗口色（亮 #efefef，暗色主题下与
-        # 页面背景形成大色块）。写法对齐旧版 zbw.BasicTab（BetterScrollArea.view）。
+        # 页面背景形成大色块）。
         inner.setStyleSheet("QWidget {background-color: rgba(0,0,0,0); border: none}")
         innerLayout = QVBoxLayout(inner)
-        innerLayout.setContentsMargins(0, 4, 0, 0)
+        innerLayout.setContentsMargins(MARGIN, 4, MARGIN, 0)
         innerLayout.setSpacing(SPACING)
 
         # 列表区：CardGroup 装 CourseCard（在滚动内容里，自然高度不占 stretch）
@@ -298,7 +312,7 @@ class FavoritesPage(QWidget):
             self.remove_favorite(teaching_class_id)
 
     def clear_all(self):
-        """清空全部收藏（二次确认，参考 pySeatShuffle InfoBar 交互范式）。"""
+        """清空全部收藏（二次确认）。"""
         infoBar = InfoBar(
             InfoBarIcon.WARNING,
             "清空收藏",
@@ -490,20 +504,14 @@ class FavoritesPage(QWidget):
         )
 
     # ------------------------------------------------------------------
-    # 加载态
+    # 加载态（与选课页/结果页统一的列表内加载卡；不阻塞页面交互）
     # ------------------------------------------------------------------
 
     def _show_loading(self):
-        # 遮罩统一挂插件最高层级页面（MainPage）：覆盖整个插件页区域，不覆盖
-        # 宿主主窗口；MainPage 未注入/未挂载时退回收藏页自身
-        self._loading_box = zbw.LoadingMessageBox(info_parent(self))
-        self._loading_box.setText("正在刷新占用…")
-        self._loading_box.show()
+        """刷新占用：在列表顶部插入统一加载卡（旧快照保留在下方照常显示）。"""
+        show_list_loading(
+            self.cardGroup, FAVORITE_LOADING_WID, REFRESH_TEXT, pos=0,
+        )
 
     def _close_loading(self):
-        if self._loading_box is not None:
-            try:
-                self._loading_box.close()
-            except Exception as e:
-                logging.warning(f"关闭 LoadingMessageBox 失败：{e}")
-            self._loading_box = None
+        hide_list_loading(self.cardGroup, FAVORITE_LOADING_WID)
