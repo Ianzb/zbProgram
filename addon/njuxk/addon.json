@@ -47,7 +47,7 @@
     }
   },
   "packages": [
-    "onnxruntime>=1.20.0"
+    "onnxruntime>=1.32.0"
   ],
   "url": "https://drive.ianzb.cn/code/zbProgram/addon/njuxk/addon.json"
 }

@@ -2,7 +2,6 @@
 
 <div align="center">
 
-
 作者：Ianzb
 
 ![Release Download](https://img.shields.io/github/downloads/Ianzb/program/total?style=flat-square)
@@ -17,13 +16,32 @@
 
 </div>
 
-## [官网](https://ianzb.github.io/program/)
+## 官网
 
-## 介绍
+<https://ianzb.github.io/program/>
 
-zb小程序是一款使用Python开发，基于PySide6和PySide6-Fluent-Widgets开发的开源桌面应用程序，使用Pyinstaller和Inno Setup打包为exe可执行程序发布。  
-程序作为一款轻量级、可扩展的工具箱，采取模块化的设计理念，支持较自由的插件功能。  
-作品自2022年下半年面世，历经较长时间开发和多次升级与重构，是作者的第一个较为完善的编程项目，见证了作者Python开发能力的进步，将保持长时间更新。
+## 简介
+
+zb小程序是一款面向 Windows 的开源桌面工具箱，使用 Python 开发，界面基于 PySide6 与 PySide6-Fluent-Widgets。
+
+程序本体负责插件管理、任务中心、设置与自动更新等基础能力，具体功能以插件形式提供。项目自 2022 年开始持续开发与迭代，目前仍在维护中。
+
+## 主要特性
+
+- **插件化架构**：功能以插件形式独立开发与安装，支持在线安装、更新、卸载与热重载；插件可声明所需运行库，由程序自动安装适配当前环境的 wheel 包。
+- **任务中心**：统一承载插件创建的进度任务与下载任务，可从标题栏随时查看。
+- **个性化外观**：支持浅色 / 深色 / 跟随系统主题、主题色、Mica 等窗口特效，以及托盘常驻与开机自启动。
+- **自动更新**：内置版本检查与安装包更新。
+
+## 内置插件
+
+| 插件        | 说明                                                  | 目录                                       |
+|-------------|-------------------------------------------------------|--------------------------------------------|
+| 应用商店    | 一款简易的应用商店插件，支持360和腾讯应用中心的应用。 | [addon/appstore](addon/appstore)           |
+| 文件整理    | 一款简易的文件整理清理插件。                          | [addon/filemanager](addon/filemanager)     |
+| 南大选课    | 南京大学选课平台 GUI 抢课插件                         | [addon/njuxk](addon/njuxk)                 |
+| 排座工具    | 一个随机排座工具。                                    | [addon/pySeatShuffle](addon/pySeatShuffle) |
+| Seewo工具箱 | 为学校希沃白板设计的实用功能。                        | [addon/seewokit](addon/seewokit)           |
 
 ## 下载
 
@@ -36,11 +54,26 @@ zb小程序是一款使用Python开发，基于PySide6和PySide6-Fluent-Widgets�
 
 ## 开发环境
 
-- Python 3.13（支持3.12+）
-- 运行库详见requirements.txt
+本项目使用 [uv](https://docs.astral.sh/uv/) 管理 Python 与运行库，版本锁定见 `uv.lock`。
 
-## 目录介绍
+- Python 3.13+（见 `pyproject.toml` 与 `.python-version`）
+- 同步环境：`uv sync`
+- 源码运行：`uv run python zbProgram/main.pyw`
+- 打包：`uv run script/release_build.py`（可选 `-v <版本号>`），随后使用 Inno Setup 编译 `script/setup.iss`
 
-- `program`：主程序
-- `addon`：插件
-- `script`：打包相关脚本（需自行修改路径等内容）
+## 目录结构
+
+- `zbProgram/`：主程序（入口、核心模块、界面）
+- `addon/`：官方插件与插件示例
+- `docs/`：项目文档；插件开发与 API 使用说明见 [docs/addon-api.md](docs/addon-api.md)
+- `tests_njuxk/`：南大选课插件测试与人工实测清单
+- `script/`：打包与发布脚本（Nuitka、Inno Setup 配置）
+- `index.html` / `index.json`：更新日志与版本索引
+
+## 插件开发
+
+插件开发接口、`addon.json` 配置、生命周期与宿主 API 说明见 [docs/addon-api.md](docs/addon-api.md)，最小示例见 [addon/example](addon/example)。
+
+## 许可证
+
+[GPLv3](LICENSE)
