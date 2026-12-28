@@ -188,6 +188,8 @@ class XkApp(QObject):
         self._dropping = set()
         # 退选请求时的课程名（结果提示用，避免刷新后查不到）
         self._drop_names = {}
+        # 课表页「导入课表」等待两结果页返回的导入上下文（None 表示无导入进行中）
+        self._import_pending = None
         # 启动自动登录只做一次（MainPage.sync_login_state 触发）
         self._auto_login_started = False
         # 关闭登出只做一次（三层保障可能同时命中）
@@ -273,6 +275,7 @@ class XkApp(QObject):
         self.favorites_page.planRequested.connect(self._on_plan_requested)
         self.timetable_page.plannedChanged.connect(self._on_timetable_planned_changed)
         self.timetable_page.refreshRequested.connect(self._on_timetable_refresh_requested)
+        self.timetable_page.importRequested.connect(self._on_timetable_import_requested)
         # 收藏页集合变化（移除/清空）→ 同步选课页徽标与课表候选池
         self.favorites_page.favoritesChanged.connect(self._on_favorites_changed)
         # 结果页数据回传课表页：我的课程（99）/ 我的报名（01）
@@ -280,6 +283,7 @@ class XkApp(QObject):
             result_page.resultsLoading.connect(self._on_result_loading)
             result_page.resultsLoaded.connect(self._on_result_loaded)
             result_page.resultsFailed.connect(self._on_result_failed)
+            result_page.importAllRequested.connect(self._on_result_import_requested)
         # 1b. 课程页/收藏页单卡「立即报名」→ 单次提交，结果经 enrollFinished 回主线程
         self.course_page.enrollRequested.connect(self._on_enroll_requested)
         self.favorites_page.enrollRequested.connect(self._on_enroll_requested)
@@ -400,6 +404,7 @@ class XkApp(QObject):
         if not account:
             return
         # 切号前先把旧账号尚未落盘的课表占位编辑写入旧账号桶
+        self._import_pending = None
         try:
             self.timetable_page.flush_pending_save()
         except Exception as e:  # noqa: BLE001
@@ -431,9 +436,121 @@ class XkApp(QObject):
 
     def _on_result_loaded(self, other, courses):
         self.timetable_page.set_server_courses(other, courses)
+        pending = self._import_pending
+        if pending is None:
+            return
+        key = "course" if str(other) == "99" else "enroll"
+        if key in pending["remaining"]:
+            pending["remaining"].discard(key)
+            pending["counts"][key] = len(courses or [])
+            self._finish_timetable_import_if_done()
 
     def _on_result_failed(self, other, msg):
         self.timetable_page.set_server_error(other, msg)
+        pending = self._import_pending
+        if pending is None:
+            return
+        key = "course" if str(other) == "99" else "enroll"
+        if key in pending["remaining"]:
+            pending["remaining"].discard(key)
+            pending["errors"].append(str(msg or "加载失败"))
+            self._finish_timetable_import_if_done()
+
+    def _on_timetable_import_requested(self):
+        """课表页工具栏「导入课表」→ 拉取并导入「我的课程」「我的报名」全部课程。"""
+        if self._setting is not None:
+            batch_code, _category = state.load_selection(self._setting)
+            if not batch_code:
+                InfoBar.warning(
+                    title="无法导入课表",
+                    content="请先在选课页选择批次",
+                    orient=Qt.Orientation.Vertical,
+                    isClosable=True,
+                    duration=3000,
+                    position=InfoBarPosition.TOP_RIGHT,
+                    parent=self._info_parent(),
+                )
+                return
+        self._import_pending = {
+            "remaining": {"course", "enroll"},
+            "counts": {"course": 0, "enroll": 0},
+            "errors": [],
+        }
+        self.my_courses_page.load_results()
+        self.my_enroll_page.load_results()
+
+    def _finish_timetable_import_if_done(self):
+        pending = self._import_pending
+        if pending is None or pending["remaining"]:
+            return
+        self._import_pending = None
+        counts = pending["counts"]
+        errors = pending["errors"]
+        parent = self._info_parent()
+        if errors:
+            InfoBar.warning(
+                title="课表导入未完成",
+                content="；".join(errors),
+                orient=Qt.Orientation.Vertical,
+                isClosable=True,
+                duration=4000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=parent,
+            )
+            return
+        total = counts["course"] + counts["enroll"]
+        if total <= 0:
+            InfoBar.warning(
+                title="暂无可导入课程",
+                content="「我的课程」和「我的报名」当前都没有课程",
+                orient=Qt.Orientation.Vertical,
+                isClosable=True,
+                duration=3000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=parent,
+            )
+            return
+        InfoBar.success(
+            title="已导入课表",
+            content=(
+                f"已导入我的课程 {counts['course']} 门、"
+                f"我的报名 {counts['enroll']} 门"
+            ),
+            orient=Qt.Orientation.Vertical,
+            isClosable=True,
+            duration=3500,
+            position=InfoBarPosition.TOP_RIGHT,
+            parent=parent,
+        )
+
+    def _on_result_import_requested(self, other, courses):
+        """「我的课程」/「我的报名」页点击「全部导入课表」→ 导入课表页并提示。"""
+        label = "我的课程" if str(other) == "99" else "我的报名"
+        count = self.timetable_page.import_server_courses(other, courses)
+        parent = self._info_parent()
+        if count:
+            InfoBar.success(
+                title="已导入课表",
+                content=(
+                    f"已将「{label}」中的 {count} 门课程导入课表，"
+                    "可在「课表」页签查看"
+                ),
+                orient=Qt.Orientation.Vertical,
+                isClosable=True,
+                duration=3500,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=parent,
+            )
+        else:
+            InfoBar.warning(
+                title="暂无可导入课程",
+                content=f"「{label}」当前没有可导入的课程",
+                orient=Qt.Orientation.Vertical,
+                isClosable=True,
+                duration=3000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=parent,
+            )
 
     def _on_plan_requested(self, teaching_class_id):
         """课程/收藏卡片点击「加入课表 / 移出课表」→ 切换计划并提示。"""
@@ -1619,6 +1736,7 @@ class XkApp(QObject):
 
     def _enter_logged_out(self):
         """进入未登录态：课程页/结果页清空 + MainPage 切回登录层并隐藏账号按钮。"""
+        self._import_pending = None
         self.course_page.reset_to_login()
         self.my_courses_page.clear_results()
         self.my_enroll_page.clear_results()

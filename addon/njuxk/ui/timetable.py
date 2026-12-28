@@ -361,6 +361,8 @@ class TimetablePage(QWidget):
     plannedChanged = Signal()
     #: 请求刷新服务器课程层：True=强制刷新（工具栏按钮），False=页签进入按需刷新
     refreshRequested = Signal(bool)
+    #: 请求从「我的课程」「我的报名」拉取并导入全部课程
+    importRequested = Signal()
 
     def __init__(self, parent=None, client=None, setting=None, program=None):
         super().__init__(parent)
@@ -431,6 +433,10 @@ class TimetablePage(QWidget):
         self.hideConflictCheck.setToolTip("在左侧候选课程中隐藏与当前课表冲突的课程")
         self.showEnrollCheck = CheckBox("显示报名中", self)
         self.showEnrollCheck.setToolTip("显示/计入「我的报名」中的课程")
+        self.importButton = PushButton(FIF.DOWNLOAD, "导入课表", self)
+        self.importButton.setToolTip(
+            "从「我的课程」「我的报名」列表拉取并导入全部课程到课表"
+        )
         self.copyButton = PushButton(FIF.COPY, "复制摘要", self)
         self.copyButton.setToolTip("把当前课表安排复制为文本摘要")
         self.refreshButton = ToolButton(FIF.SYNC, self)
@@ -441,6 +447,7 @@ class TimetablePage(QWidget):
         toolRow.addWidget(self.hideConflictCheck)
         toolRow.addWidget(self.showEnrollCheck)
         toolRow.addStretch(1)
+        toolRow.addWidget(self.importButton)
         toolRow.addWidget(self.copyButton)
         toolRow.addWidget(self.refreshButton)
         root.addLayout(toolRow)
@@ -615,6 +622,7 @@ class TimetablePage(QWidget):
         self.showEnrollCheck.toggled.connect(self._on_show_enroll_toggled)
         self.searchEdit.textChanged.connect(self._on_search_changed)
         self.addPlaceholderButton.clicked.connect(self._on_add_placeholder_clicked)
+        self.importButton.clicked.connect(self._on_import_clicked)
         self.copyButton.clicked.connect(self._on_copy_clicked)
         self.refreshButton.clicked.connect(lambda: self.refreshRequested.emit(True))
         self.board.cellClicked.connect(self._on_cell_clicked)
@@ -697,6 +705,34 @@ class TimetablePage(QWidget):
         self._server_loading[key] = False
         self._server_errors[key] = str(msg or "")
         self._update_status()
+
+    def import_server_courses(self, other, courses):
+        """把「我的课程」(99) / 「我的报名」(01) 列表的全部课程导入课表。
+
+        导入会替换该只读层的快照（按 teaching_class_id 去重），清除对应错误
+        提示；导入「我的报名」时若之前关闭了「显示报名中」会自动重新开启，
+        确保导入的课程在网格中可见。返回实际导入的课程数。
+        """
+        key = "course" if str(other) == "99" else "enroll"
+        deduped = []
+        seen = set()
+        for item in courses or []:
+            course = timetable.course_from_dict(item)
+            if course is None or not course.teaching_class_id:
+                continue
+            if course.teaching_class_id in seen:
+                continue
+            seen.add(course.teaching_class_id)
+            deduped.append(course)
+        self._server_courses[key] = deduped
+        self._server_errors[key] = ""
+        self._server_loading[key] = False
+        if key == "enroll" and not self._state["view"].get("show_enroll", True):
+            self._state["view"]["show_enroll"] = True
+            self._persist_state()
+            self._sync_toolbar_from_state()
+        self._rebuild_all()
+        return len(deduped)
 
     def on_shown(self):
         """页签切到本页：刷新收藏并请求按需刷新服务器课程层。"""
@@ -1321,6 +1357,10 @@ class TimetablePage(QWidget):
             groups.append(self._server_courses["enroll"])
         groups.append(planned)
         return timetable.build_summary(groups, self._state.get("placeholders") or [])
+
+    def _on_import_clicked(self):
+        self.flush_pending_save()
+        self.importRequested.emit()
 
     def _on_copy_clicked(self):
         text = self.summary_text()

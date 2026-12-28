@@ -94,12 +94,16 @@ class CourseResultPage(QWidget):
         dropRequested(str) —— 删除请求（teaching_class_id），转发自卡片
             （``canDelete=="1"`` 的卡片有按钮：我的课程页「退选」/ 我的报名页
             「取消报名」），由装配层接二次确认 + ``delete_volunteer`` 流程
+        importAllRequested(str, list) —— 「全部导入课表」请求
+            （other="99"/"01", 当前列表全部 Course），由装配层转发课表页导入
     """
 
     # InfoBar / 对话框挂载标记（对齐 ui/course.py / ui/favorites.py）
     _info_parent_flag = True
 
     dropRequested = Signal(str)
+    #: 「全部导入课表」请求：(other="99"/"01", 当前列表全部 Course)
+    importAllRequested = Signal(str, list)
     #: 课程结果加载完成：(other="99"/"01", 已解析 Course 列表) —— 供课表页复用
     resultsLoaded = Signal(str, list)
     #: 课程结果加载失败/无批次提示：(other, 错误文案)
@@ -179,6 +183,11 @@ class CourseResultPage(QWidget):
         self.titleLabel = StrongBodyLabel(self._title, self)
         self.countLabel = BodyLabel("", self)
         self.countLabel.setTextColor("#606060", "#d2d2d2")
+        self.importButton = PushButton(FIF.CALENDAR, "全部导入课表", self)
+        self.importButton.setToolTip(
+            f"将「{self._title}」列表中的全部课程导入「课表」可视化界面"
+        )
+        self.importButton.setEnabled(False)
         self.refreshButton = ToolButton(FIF.SYNC, self)
         self.refreshButton.setToolTip(
             f"刷新{self._title}：重新拉取选课结果（选课/退选后数据会变）"
@@ -186,6 +195,7 @@ class CourseResultPage(QWidget):
         toolRow.addWidget(self.titleLabel)
         toolRow.addWidget(self.countLabel)
         toolRow.addStretch(1)
+        toolRow.addWidget(self.importButton)
         toolRow.addWidget(self.refreshButton)
         self.vBoxLayout.addLayout(toolRow)
 
@@ -242,8 +252,12 @@ class CourseResultPage(QWidget):
     def _connect_signals(self):
         self.refreshButton.clicked.connect(self.load_results)
         self.retryButton.clicked.connect(self.load_results)
+        self.importButton.clicked.connect(self._on_import_clicked)
         self._resultsReady.connect(self._on_results_ready)
         self._loadError.connect(self._on_load_error)
+
+    def _on_import_clicked(self):
+        self.importAllRequested.emit(self._other, list(self._loaded_courses))
 
     # ------------------------------------------------------------------
     # 数据加载（线程池 + 序号防乱序，范式对齐 ui/course.py）
@@ -320,6 +334,7 @@ class CourseResultPage(QWidget):
             "暂无已选课程" if self._other == "99" else "暂无报名记录"
         )
         self.emptyLabel.setVisible(total == 0)
+        self.importButton.setEnabled(total > 0)
 
     def _total_credits(self) -> float:
         """当前列表内可解析学分之和（credit 缺失/非数字的课程跳过）。"""
@@ -341,6 +356,7 @@ class CourseResultPage(QWidget):
         self.errorLabel.setText(msg)
         self.errorRow.setVisible(True)
         self.emptyLabel.setVisible(False)
+        self.importButton.setEnabled(False)
         self.resultsFailed.emit(self._other, msg)
 
     def find_course(self, teaching_class_id):
@@ -377,6 +393,7 @@ class CourseResultPage(QWidget):
         self.countLabel.setText("")
         self.errorRow.hide()
         self.emptyLabel.hide()
+        self.importButton.setEnabled(False)
 
     # ------------------------------------------------------------------
     # 加载态
@@ -386,6 +403,7 @@ class CourseResultPage(QWidget):
         """清空旧卡片并显示统一的列表加载卡。"""
         self.emptyLabel.hide()
         self.errorRow.hide()
+        self.importButton.setEnabled(False)
         self.cardGroup.clearCard()
         show_list_loading(self.cardGroup, LOADING_WID)
 
@@ -399,6 +417,7 @@ class CourseResultPage(QWidget):
         self.cardGroup.clearCard()
         self._loaded_courses = []
         self.countLabel.setText("")
+        self.importButton.setEnabled(False)
         self.emptyLabel.setText(text)
         self.emptyLabel.setVisible(True)
         self.resultsLoaded.emit(self._other, [])
