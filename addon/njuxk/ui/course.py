@@ -185,6 +185,7 @@ class CoursePage(QWidget):
     信号：
         enrollRequested(str) —— 立即报名请求（teaching_class_id），转发自卡片
         grabRequested(str)   —— 加入抢课请求（teaching_class_id），转发自卡片
+        planRequested(str)   —— 加入/移出课表计划请求（teaching_class_id），转发自卡片
         dropRequested(str)   —— 退选请求（teaching_class_id），转发自卡片
             （仅 ``is_choose=="1"`` 的卡片显示「退选」按钮）
         favoriteToggled(str, bool) —— 收藏切换（teaching_class_id, 是否收藏），
@@ -200,6 +201,7 @@ class CoursePage(QWidget):
 
     enrollRequested = Signal(str)
     grabRequested = Signal(str)
+    planRequested = Signal(str)
     dropRequested = Signal(str)
     favoriteToggled = Signal(str, bool)
     loginRequired = Signal()
@@ -1056,6 +1058,10 @@ class CoursePage(QWidget):
         """
         self.cardGroup.clearCard()
         tactic = self._current_batch_tactic_name()
+        planned_ids = (
+            state.timetable_planned_ids(self._setting)
+            if self._setting is not None else set()
+        )
         for course in self._filtered_courses():
             card = CourseCard(self)
             card.client = self.client
@@ -1064,10 +1070,12 @@ class CoursePage(QWidget):
                 tactic,
                 self._is_favorited(course.teaching_class_id),
             )
+            card.set_planned(course.teaching_class_id in planned_ids)
             card.set_rating(self._lookup_rating(course))
             card.favoriteToggled.connect(self._on_favorite_toggled)
             card.enrollRequested.connect(self.enrollRequested)
             card.grabRequested.connect(self.grabRequested)
+            card.planRequested.connect(self.planRequested)
             card.dropRequested.connect(self.dropRequested)
             card.remarkResolved.connect(self._on_remark_resolved)
             self.cardGroup.addCard(card, wid=course.teaching_class_id)
@@ -1242,6 +1250,17 @@ class CoursePage(QWidget):
         if card is not None:
             card.set_favorited(favorited)
         self.favoriteToggled.emit(teaching_class_id, favorited)
+
+    def refresh_plan_badges(self):
+        """按本地课表计划重刷所有课程卡片的「加入/移出课表」按钮状态。"""
+        planned_ids = (
+            state.timetable_planned_ids(self._setting)
+            if self._setting is not None else set()
+        )
+        for card in self.cardGroup.getCards():
+            if getattr(card, "course", None) is None:
+                continue
+            card.set_planned(card.course.teaching_class_id in planned_ids)
 
     def refresh_favorite_badges(self):
         """按本地收藏集重刷**所有**课程卡片的收藏徽标与按钮文案。

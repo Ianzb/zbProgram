@@ -80,6 +80,7 @@ class FavoritesPage(QWidget):
         enrollRequested(str)    —— 立即报名请求（teaching_class_id），转发自卡片
             （收藏页卡片与选课页共用 ``CourseCard``，右侧「立即报名」按钮此前
             未接线，点击无反应；现与选课页走同一 ``_on_enroll_requested`` 流程）
+        planRequested(str)      —— 加入/移出课表计划请求，转发自卡片
         dropRequested(str)      —— 退选请求（teaching_class_id），转发自卡片
             （收藏页卡片与选课页共用 ``CourseCard``，已报名时同样显示「退选」）
         favoritesChanged()      —— 收藏集合结构变化（移除/清空）
@@ -93,6 +94,7 @@ class FavoritesPage(QWidget):
     grabRequested = Signal(str)
     grabAllRequested = Signal(list)
     enrollRequested = Signal(str)
+    planRequested = Signal(str)
     dropRequested = Signal(str)
     favoritesChanged = Signal()
 
@@ -234,6 +236,9 @@ class FavoritesPage(QWidget):
         self.cardGroup.clearCard()
         setting = self.setting
         favorites = state.list_favorites(setting) if setting is not None else []
+        planned_ids = (
+            state.timetable_planned_ids(setting) if setting is not None else set()
+        )
         for fav in favorites:
             if not isinstance(fav, dict):
                 continue
@@ -249,14 +254,28 @@ class FavoritesPage(QWidget):
                 tactic_name=str(fav.get("tactic_name") or ""),
                 favorited=True,
             )
+            card.set_planned(tid in planned_ids)
             card.set_rating(self._lookup_rating(card.course))
             card.favoriteToggled.connect(self._on_card_favorite_toggled)
             card.grabRequested.connect(self.grabRequested)
             card.enrollRequested.connect(self.enrollRequested)
+            card.planRequested.connect(self.planRequested)
             card.dropRequested.connect(self.dropRequested)
             card.remarkResolved.connect(self._on_remark_resolved)
             self.cardGroup.addCard(card, wid=tid)
         self._update_empty()
+
+    def refresh_plan_badges(self):
+        """按本地课表计划刷新收藏卡片「加入/移出课表」按钮文本。"""
+        setting = self.setting
+        if setting is None:
+            return
+        planned_ids = state.timetable_planned_ids(setting)
+        for card in self.cardGroup.getCards():
+            course = getattr(card, "course", None)
+            if course is None:
+                continue
+            card.set_planned(course.teaching_class_id in planned_ids)
 
     def _on_remark_resolved(self, teaching_class_id, remark):
         """详情接口回填的备注写入本地收藏记录（下次渲染卡片即可显示）。"""

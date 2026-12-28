@@ -313,6 +313,7 @@ class CourseCard(zbw.CardWidget):
     favoriteToggled = Signal(str, bool)
     enrollRequested = Signal(str)
     grabRequested = Signal(str)
+    planRequested = Signal(str)
     dropRequested = Signal(str)
     #: 详情接口回填的备注（teaching_class_id, 合并后的备注）——供页面持久化
     remarkResolved = Signal(str, str)
@@ -326,6 +327,7 @@ class CourseCard(zbw.CardWidget):
         self._tactic_name = ""
         self._favorited = False
         self._chosen = False
+        self._planned = False
         #: 结果页模式（我的课程/我的报名）：布局与选课/收藏页一致，但只保留
         #: 删除按钮（退选/取消报名），隐藏收藏/报名/抢课
         self._result_mode = bool(result_mode)
@@ -389,6 +391,9 @@ class CourseCard(zbw.CardWidget):
         # 已满课程把「立即报名」降级为普通按钮外观（见 _set_enroll_plain）
         self._enroll_plain = False
         self.grabButton = PushButton(FIF.PLAY, "加入抢课", self)
+        # 可视化课表计划：加入/移出「课表」页签的本地计划（结果页模式隐藏）
+        self.planButton = PushButton(FIF.CALENDAR, "加入课表", self)
+        self.planButton.setToolTip("加入可视化课表计划")
         # 退选/取消报名：结果页模式（我的课程/我的报名）唯一动作按钮，文案由
         # 构造参数 drop_label 决定；普通模式仅已报名时显示，点击后由装配层弹二次确认
         self.dropButton = PushButton(FIF.DELETE, self._drop_label, self)
@@ -482,6 +487,7 @@ class CourseCard(zbw.CardWidget):
         right.addWidget(self.favButton)
         right.addWidget(self.enrollButton)
         right.addWidget(self.grabButton)
+        right.addWidget(self.planButton)
         right.addWidget(self.dropButton)
         self._rightLayout = right
 
@@ -512,7 +518,7 @@ class CourseCard(zbw.CardWidget):
             layout.takeAt(0)  # 取出旧项（保留按钮 widget，丢弃旧 stretch）
         layout.setSpacing(0)
         buttons = (self.favButton, self.enrollButton,
-                   self.grabButton, self.dropButton)
+                   self.grabButton, self.planButton, self.dropButton)
         visible = [b for b in buttons if not b.isHidden()]
         if not visible:
             return
@@ -526,6 +532,7 @@ class CourseCard(zbw.CardWidget):
         self.favButton.clicked.connect(self._on_fav_clicked)
         self.enrollButton.clicked.connect(self._on_enroll_clicked)
         self.grabButton.clicked.connect(self._on_grab_clicked)
+        self.planButton.clicked.connect(self._on_plan_clicked)
         self.dropButton.clicked.connect(self._on_drop_clicked)
         self.infoButton.clicked.connect(self._on_info_clicked)
         self.ratingButton.clicked.connect(self._on_rating_clicked)
@@ -578,6 +585,15 @@ class CourseCard(zbw.CardWidget):
         """单独更新「已报名」徽标（``is_choose=="1"``）。"""
         self._chosen = bool(flag)
         self.chosenBadge.setVisible(self._chosen)
+
+    def set_planned(self, flag):
+        """更新「加入课表 / 移出课表」按钮状态（本地课表计划）。"""
+        self._planned = bool(flag)
+        self.planButton.setText("移出课表" if self._planned else "加入课表")
+        self.planButton.setToolTip(
+            "已加入课表，点击移出课表"
+            if self._planned else "加入可视化课表计划"
+        )
 
     def _update_category_badge(self):
         """课程类别标签（专业/公选课/体育…）。
@@ -645,6 +661,7 @@ class CourseCard(zbw.CardWidget):
             self.favButton.hide()
             self.enrollButton.hide()
             self.grabButton.hide()
+            self.planButton.hide()
             show_drop = (
                     self._allow_drop
                     and self.course.can_delete == "1"
@@ -655,6 +672,7 @@ class CourseCard(zbw.CardWidget):
             self.dropButton.setToolTip(f"{self._drop_label}该课程（需二次确认）")
             self._relayout_action_buttons()
             return
+        self.planButton.show()
         if self.course.is_choose == "1":
             self.enrollButton.hide()
             self.grabButton.hide()
@@ -760,6 +778,11 @@ class CourseCard(zbw.CardWidget):
         if self.course is None:
             return
         self.grabRequested.emit(self.course.teaching_class_id)
+
+    def _on_plan_clicked(self):
+        if self.course is None:
+            return
+        self.planRequested.emit(self.course.teaching_class_id)
 
     def _on_drop_clicked(self):
         if self.course is None:

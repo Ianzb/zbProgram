@@ -21,6 +21,10 @@ DEFAULTS = {
     "favorites_by_account": {},
     # 按账号分桶的抢课任务：{学号: [任务记录, ...]}
     "tasks_by_account": {},
+    # 课表安排（计划课程 / 自定义占位 / 视图偏好）：无账号时回退全局键，
+    # 有账号时按学号分桶到 timetable_by_account
+    "timetable": {},
+    "timetable_by_account": {},
     "scheduler": {
         # 随机延迟默认 1~2 秒（2026-08-31 由 0.5~1.5 调整；旧值经
         # get_scheduler_config 的迁移逻辑自动升级，见 _OLD_DELAY_DEFAULTS）

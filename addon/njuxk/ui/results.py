@@ -100,6 +100,12 @@ class CourseResultPage(QWidget):
     _info_parent_flag = True
 
     dropRequested = Signal(str)
+    #: 课程结果加载完成：(other="99"/"01", 已解析 Course 列表) —— 供课表页复用
+    resultsLoaded = Signal(str, list)
+    #: 课程结果加载失败/无批次提示：(other, 错误文案)
+    resultsFailed = Signal(str, str)
+    #: 开始加载课程结果：(other)
+    resultsLoading = Signal(str)
 
     # 内部线程信号（工作线程 emit，主线程槽接收）
     _resultsReady = Signal(object)
@@ -264,6 +270,7 @@ class CourseResultPage(QWidget):
         seq = self._load_seq
         self.refreshButton.setEnabled(False)
         self._show_loading()
+        self.resultsLoading.emit(self._other)
         self._thread_pool().submit(self._fetch_worker, seq, batch_code)
 
     def _fetch_worker(self, seq, batch_code):
@@ -290,6 +297,7 @@ class CourseResultPage(QWidget):
         ]
         self._loaded_courses = courses
         self._render()
+        self.resultsLoaded.emit(self._other, list(courses))
 
     def _render(self):
         """按已加载课程重建卡片列表与计数标签（不发请求）。"""
@@ -333,6 +341,7 @@ class CourseResultPage(QWidget):
         self.errorLabel.setText(msg)
         self.errorRow.setVisible(True)
         self.emptyLabel.setVisible(False)
+        self.resultsFailed.emit(self._other, msg)
 
     def find_course(self, teaching_class_id):
         """按 teaching_class_id 在已加载列表里找 Course（找不到返回 None）。
@@ -392,3 +401,5 @@ class CourseResultPage(QWidget):
         self.countLabel.setText("")
         self.emptyLabel.setText(text)
         self.emptyLabel.setVisible(True)
+        self.resultsLoaded.emit(self._other, [])
+        self.resultsFailed.emit(self._other, text)

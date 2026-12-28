@@ -14,6 +14,7 @@ from __future__ import annotations
 import time
 
 from . import settings as _settings
+from . import timetable as _timetable
 
 
 # ==================== 当前账号 ====================
@@ -67,7 +68,7 @@ def _save_favorites(setting, favorites: list, account=None) -> None:
     """写回收藏：有账号 → 账号桶；无账号 → 旧全局键（兼容测试/老数据）。"""
     key = _resolve_account(setting, account)
     if key:
-        mapping = _favorites_map(setting)
+        mapping = dict(_favorites_map(setting))
         mapping[key] = favorites
         setting.save("favorites_by_account", mapping)
     else:
@@ -160,7 +161,7 @@ def save_tasks(setting, tasks: list, account=None) -> None:
         return
     key = _resolve_account(setting, account)
     if key:
-        mapping = _tasks_map(setting)
+        mapping = dict(_tasks_map(setting))
         mapping[key] = tasks
         setting.save("tasks_by_account", mapping)
     else:
@@ -169,6 +170,53 @@ def save_tasks(setting, tasks: list, account=None) -> None:
 
 def clear_tasks(setting, account=None) -> None:
     save_tasks(setting, [], account)
+
+
+# ==================== 课表安排（按账号） ====================
+
+
+def _timetable_map(setting) -> dict:
+    value = setting.read("timetable_by_account")
+    return value if isinstance(value, dict) else {}
+
+
+def load_timetable(setting, account=None) -> dict:
+    """读取当前账号的课表安排并归一化（无账号回退全局 ``timetable``）。"""
+    if setting is None:
+        return _timetable.default_state()
+    key = _resolve_account(setting, account)
+    if key:
+        raw = _timetable_map(setting).get(key)
+    else:
+        raw = setting.read("timetable")
+    return _timetable.normalize_state(raw)
+
+
+def save_timetable(setting, data, account=None) -> dict:
+    """保存课表安排（归一化后落盘），返回归一化结果。"""
+    normalized = _timetable.normalize_state(data)
+    if setting is None:
+        return normalized
+    key = _resolve_account(setting, account)
+    if key:
+        mapping = dict(_timetable_map(setting))
+        mapping[key] = normalized
+        setting.save("timetable_by_account", mapping)
+    else:
+        setting.save("timetable", normalized)
+    return normalized
+
+
+def timetable_planned_ids(setting, account=None) -> set:
+    """当前账号课表计划里的 teaching_class_id 集合。"""
+    if setting is None:
+        return set()
+    data = load_timetable(setting, account)
+    return {
+        str(item.get("teaching_class_id"))
+        for item in data.get("planned") or []
+        if isinstance(item, dict) and item.get("teaching_class_id")
+    }
 
 
 # ==================== 旧数据迁移（全局 → 账号桶） ====================

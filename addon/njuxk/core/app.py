@@ -77,6 +77,7 @@ from ..ui.favorites import FavoritesPage
 from ..ui.results import CourseResultPage
 from ..ui.settings import SettingsDialog
 from ..ui.tasks import TaskPage
+from ..ui.timetable import TimetablePage
 
 # 调度器状态 → 任务卡片状态文案（与 ui/tasks.py 的 clear_finished 判定一致）
 _STATE_TEXT = {
@@ -237,6 +238,9 @@ class XkApp(QObject):
             client=self.client, setting=setting, program=program,
             other="01", title="我的报名",
         )
+        self.timetable_page = TimetablePage(
+            client=self.client, setting=setting, program=program,
+        )
         self.task_page = TaskPage(setting=setting)
         self._fallback_parent = None  # 无父窗口时给确认框用的隐藏占位
         self._connect()
@@ -264,6 +268,18 @@ class XkApp(QObject):
         # 1/3. 课程页 / 收藏页 单卡「加入抢课」→ 创建任务并启动
         self.course_page.grabRequested.connect(self._on_grab_requested)
         self.favorites_page.grabRequested.connect(self._on_grab_requested)
+        # 1a. 课程页/收藏页卡片「加入/移出课表」→ 本地课表计划
+        self.course_page.planRequested.connect(self._on_plan_requested)
+        self.favorites_page.planRequested.connect(self._on_plan_requested)
+        self.timetable_page.plannedChanged.connect(self._on_timetable_planned_changed)
+        self.timetable_page.refreshRequested.connect(self._on_timetable_refresh_requested)
+        # 收藏页集合变化（移除/清空）→ 同步选课页徽标与课表候选池
+        self.favorites_page.favoritesChanged.connect(self._on_favorites_changed)
+        # 结果页数据回传课表页：我的课程（99）/ 我的报名（01）
+        for result_page in (self.my_courses_page, self.my_enroll_page):
+            result_page.resultsLoading.connect(self._on_result_loading)
+            result_page.resultsLoaded.connect(self._on_result_loaded)
+            result_page.resultsFailed.connect(self._on_result_failed)
         # 1b. 课程页/收藏页单卡「立即报名」→ 单次提交，结果经 enrollFinished 回主线程
         self.course_page.enrollRequested.connect(self._on_enroll_requested)
         self.favorites_page.enrollRequested.connect(self._on_enroll_requested)
@@ -323,6 +339,7 @@ class XkApp(QObject):
             page.login_card.loginFinishedSignal.connect(self._on_login_card_finished)
         # 收藏页 Loading 遮罩挂 MainPage（覆盖整个插件页区域，不挂宿主窗口）
         self.favorites_page.set_main_page(page)
+        self.timetable_page.set_main_page(page)
         self.course_page.loginRequired.connect(page.show_login_layer)
         # 顶栏「设置」按钮（账号按钮右侧，未登录也可见）→ 打开设置弹窗
         page.settingsRequested.connect(self._open_settings)
@@ -382,18 +399,94 @@ class XkApp(QObject):
         account = self._account_key()
         if not account:
             return
+        # 切号前先把旧账号尚未落盘的课表占位编辑写入旧账号桶
+        try:
+            self.timetable_page.flush_pending_save()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新课表待保存数据失败：%s", e)
         self._suspend_tasks()
         state.set_current_account(self._setting, account)
         state.migrate_account_data(self._setting, account)
+        try:
+            self.timetable_page.load_account_data()
+        except Exception as e:  # noqa: BLE001 - 课表加载失败不影响任务恢复
+            logging.debug("加载课表数据失败：%s", e)
         try:
             self.favorites_page.refresh_list()
         except Exception as e:  # noqa: BLE001 - 刷新失败不影响任务恢复
             logging.debug("刷新收藏页失败：%s", e)
         try:
             self.course_page.refresh_favorite_badges()
+            self.course_page.refresh_plan_badges()
         except Exception as e:  # noqa: BLE001
-            logging.debug("刷新课程页收藏徽标失败：%s", e)
+            logging.debug("刷新课程页徽标失败：%s", e)
         self._restore_tasks()
+
+    # ------------------------------------------------------------------
+    # 课表安排（结果页回传 / 卡片加入 / 刷新）
+    # ------------------------------------------------------------------
+
+    def _on_result_loading(self, other):
+        self.timetable_page.set_server_loading(other, True)
+
+    def _on_result_loaded(self, other, courses):
+        self.timetable_page.set_server_courses(other, courses)
+
+    def _on_result_failed(self, other, msg):
+        self.timetable_page.set_server_error(other, msg)
+
+    def _on_plan_requested(self, teaching_class_id):
+        """课程/收藏卡片点击「加入课表 / 移出课表」→ 切换计划并提示。"""
+        course = self._find_course(teaching_class_id)
+        if course is None:
+            InfoBar.warning(
+                title="无法加入课表",
+                content="未找到课程信息，请刷新列表后重试",
+                orient=Qt.Orientation.Vertical,
+                isClosable=True,
+                duration=3000,
+                position=InfoBarPosition.TOP_RIGHT,
+                parent=self._info_parent(),
+            )
+            return
+        result = self.timetable_page.toggle_plan_course(course)
+        self.timetable_page.notify_plan_result(result)
+
+    def _on_timetable_planned_changed(self):
+        """课表计划变化 → 刷新选课页/收藏页卡片的「加入/移出课表」按钮。"""
+        try:
+            self.course_page.refresh_plan_badges()
+        except Exception as e:  # noqa: BLE001 - 刷新失败不影响课表操作
+            logging.debug("刷新选课页课表按钮失败：%s", e)
+        try:
+            self.favorites_page.refresh_plan_badges()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新收藏页课表按钮失败：%s", e)
+
+    def _on_timetable_refresh_requested(self, force):
+        """课表页请求刷新服务器课程层。
+
+        force=True（工具栏刷新按钮）→ 强制重新拉取两个结果页；
+        force=False（进入课表页签）→ 走结果页 on_shown 按需刷新（仅置脏时请求）。
+        """
+        if force:
+            self.my_courses_page.load_results()
+            self.my_enroll_page.load_results()
+        else:
+            self.my_courses_page.on_shown()
+            self.my_enroll_page.on_shown()
+
+    def _on_favorites_changed(self):
+        """收藏页移除/清空 → 刷新选课页徽标与课表候选池。"""
+        try:
+            self.course_page.refresh_favorite_badges()
+            self.course_page.refresh_plan_badges()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新选课页徽标失败：%s", e)
+        try:
+            self.timetable_page.refresh_favorites()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新课表候选池失败：%s", e)
 
     # ------------------------------------------------------------------
     # 抢课任务持久化 / 恢复
@@ -1192,6 +1285,10 @@ class XkApp(QObject):
         logging.debug("收藏切换：%s -> %s", teaching_class_id, bool(favorited))
         self.favorites_page.refresh_list()
         self.course_page.refresh_favorite_badges()
+        try:
+            self.timetable_page.refresh_favorites()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("刷新课表候选池失败：%s", e)
 
     # ------------------------------------------------------------------
     # 任务页控制 → 调度器
@@ -1497,6 +1594,10 @@ class XkApp(QObject):
 
     def _on_account_logout_ready(self):
         """主线程：清会话（**账号记录保留**）→ 课程页清空 + 切回登录层 → 弹提示。"""
+        try:
+            self.timetable_page.flush_pending_save()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("退出前保存课表失败：%s", e)
         if self._setting is not None:
             state.clear_session(self._setting)
             # 显式退出 ≠ 删除账号：user/pwd 与 accounts 列表都保留（多账号
@@ -1521,6 +1622,10 @@ class XkApp(QObject):
         self.course_page.reset_to_login()
         self.my_courses_page.clear_results()
         self.my_enroll_page.clear_results()
+        try:
+            self.timetable_page.reset_for_logout()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("重置课表页失败：%s", e)
         if self.main_page is not None:
             self.main_page.on_logged_out()
 
@@ -1550,7 +1655,8 @@ class XkApp(QObject):
         """
         if self.main_page is not None:
             return self.main_page
-        for page in (self.task_page, self.course_page, self.favorites_page):
+        for page in (self.task_page, self.course_page, self.favorites_page,
+                     self.timetable_page):
             if page is not None:
                 return page
         return None
@@ -1681,6 +1787,10 @@ class XkApp(QObject):
 
         第一层关闭保障：宿主卸载插件 / 正常关闭时调用。登出失败不影响后续清理。
         """
+        try:
+            self.timetable_page.flush_pending_save()
+        except Exception as e:  # noqa: BLE001
+            logging.debug("关闭前保存课表失败：%s", e)
         try:
             self.logout_on_exit()
         except Exception:

@@ -80,7 +80,7 @@ class MainPage(QWidget):
         ├── 顶栏（左：标题「南大选课」；右：账号按钮 + 下拉菜单）
         └── QStackedWidget
             ├── index 0: 登录层（LoginCard 居中）
-            └── index 1: BasicTabPage（选课 / 收藏 / 任务 / 我的课程 / 我的报名）
+            └── index 1: BasicTabPage（选课 / 课表 / 收藏 / 任务 / 我的课程 / 我的报名）
 
     - 未登录：堆叠停在登录层（三页签被盖住，不可见也不可切换），账号按钮隐藏；
     - 登录成功：切到页签层，账号按钮显示学号；
@@ -183,9 +183,10 @@ class MainPage(QWidget):
         loginLayout.addStretch(1)
 
     def _build_tabs(self, app):
-        """页签层（index 1）：选课 / 收藏 / 任务 / 我的课程 / 我的报名 五个页签。"""
+        """页签层（index 1）：选课 / 课表 / 收藏 / 任务 / 我的课程 / 我的报名 六个页签。"""
         self.tabs = zbw.BasicTabPage(self)
         self.tabs.addPage(app.course_page, "选课", FIF.EDUCATION)
+        self.tabs.addPage(app.timetable_page, "课表", FIF.CALENDAR)
         self.tabs.addPage(app.favorites_page, "收藏", FIF.HEART)
         self.tabs.addPage(app.task_page, "任务", FIF.PLAY)
         # 选课结果两页（courseResult.do）：我的报名（报名/抽签队列，other=01）/
@@ -253,11 +254,14 @@ class MainPage(QWidget):
             badge.hide()
 
     def _on_tab_changed(self, index):
-        """页签切换：当前页是结果页且置脏/从未加载过 → 触发一次加载。"""
+        """页签切换：结果页置脏/从未加载过时刷新；课表页按需刷新服务器课程层。"""
         app = self._app
         if app is None:
             return
         widget = self.tabs.stackedWidget.widget(index)
+        if widget is app.timetable_page:
+            app.timetable_page.on_shown()
+            return
         for page in (app.my_courses_page, app.my_enroll_page):
             if widget is page:
                 page.on_shown()
@@ -266,6 +270,7 @@ class MainPage(QWidget):
         """占位页签（app is None 时保持构造可用）。"""
         self.tabs = zbw.BasicTabPage(self)
         self.tabs.addPage(BodyLabel("选课页占位", self), "选课", FIF.EDUCATION)
+        self.tabs.addPage(BodyLabel("课表页占位", self), "课表", FIF.CALENDAR)
         self.tabs.addPage(BodyLabel("收藏页占位", self), "收藏", FIF.HEART)
         self.tabs.addPage(BodyLabel("任务页占位", self), "任务", FIF.PLAY)
         self.stack.addWidget(self.tabs)

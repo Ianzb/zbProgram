@@ -29,6 +29,139 @@ WEEKDAY_NAMES = ("周一", "周二", "周三", "周四", "周五", "周六", "�
 #: ``teachingPlace`` 中的节次写法：``N-M节`` / ``N节``（如 ``5-6节``、``9节``）
 _PERIOD_RE = re.compile(r"(\d+)\s*(?:[-~]\s*(\d+))?\s*节")
 
+#: 周次写法：``4-18周``、``6周``、``1-16周(单)``、``1-16周(双)``、
+#: ``1-3,5-7周``（逗号多段共享末尾「周」/单双标记）
+_WEEK_TOKEN_RE = re.compile(
+    r"((?:\d+\s*[-~]\s*\d+|\d+)"
+    r"(?:\s*[,，、]\s*(?:\d+\s*[-~]\s*\d+|\d+))*)"
+    r"\s*周\s*(?:[（(]?\s*([单双])\s*周?\s*[）)]?)?"
+)
+_WEEK_PART_RE = re.compile(r"(\d+)(?:\s*[-~]\s*(\d+))?")
+
+
+@dataclass(frozen=True)
+class CourseSlot:
+    """一段上课时间（日次 + 节次区间 + 周次 + 地点）。
+
+    ``weeks`` 为空 ``frozenset`` 表示文案未给出可解析周次（周次未知），
+    冲突判定按「保守视为全周」处理，展示层显示原文/未知。
+    """
+
+    day: int = 0
+    start: int = 0
+    end: int = 0
+    weeks: frozenset = field(default_factory=frozenset)
+    weeks_text: str = ""
+    room: str = ""
+    raw: str = ""
+
+    @property
+    def periods(self):
+        return range(self.start, self.end + 1)
+
+
+def parse_weeks(weeks_text: Any) -> frozenset:
+    """解析周次文案 → 周次数字集合；无法解析返回空集（未知）。"""
+    text = _s(weeks_text)
+    if not text:
+        return frozenset()
+    weeks = set()
+    for match in _WEEK_TOKEN_RE.finditer(text):
+        mode = match.group(2) or ""
+        for part in re.split(r"[,，、]", match.group(1)):
+            part_match = _WEEK_PART_RE.fullmatch(part.strip())
+            if not part_match:
+                continue
+            low = int(part_match.group(1))
+            high = int(part_match.group(2)) if part_match.group(2) else low
+            if low > high:
+                low, high = high, low
+            for week in range(low, high + 1):
+                if week <= 0:
+                    continue
+                if mode == "单" and week % 2 == 0:
+                    continue
+                if mode == "双" and week % 2 == 1:
+                    continue
+                weeks.add(week)
+    return frozenset(weeks)
+
+
+def _weekday_in_segment(segment: str) -> tuple:
+    """返回 (day, 匹配到的星期词)；无星期返回 (0, "")。"""
+    for index, name in enumerate(WEEKDAY_NAMES, start=1):
+        if name in segment:
+            return index, name
+    if "周天" in segment:
+        return 7, "周天"
+    return 0, ""
+
+
+def parse_teaching_slots(teaching_place: Any) -> tuple:
+    """解析 ``teachingPlace`` 文案 → ``(CourseSlot, ...)``。
+
+    支持多段用 ``;`` / ``；`` 分隔；同一段可包含星期、节次区间（或单节）、
+    周次（区间/单节/单双周/逗号多段）与地点。无星期、无节次的行（如
+    「自由时间 7-18周 自由地点」「手工排课保存」）返回空元组。
+    """
+    text = _s(teaching_place)
+    if not text:
+        return ()
+    slots = []
+    for raw_segment in re.split(r"[;；]", text):
+        segment = raw_segment.strip()
+        if not segment:
+            continue
+        day, day_token = _weekday_in_segment(segment)
+        if not day:
+            continue
+        period_matches = list(_PERIOD_RE.finditer(segment))
+        if not period_matches:
+            continue
+        week_matches = list(_WEEK_TOKEN_RE.finditer(segment))
+        weeks_text = ",".join(
+            m.group(0).strip() for m in week_matches if m.group(0).strip()
+        )
+        weeks = parse_weeks(weeks_text)
+        # 地点 = 去掉星期词 / 节次 / 周次后的剩余文案
+        spans = [(m.start(), m.end()) for m in period_matches]
+        spans.extend((m.start(), m.end()) for m in week_matches)
+        day_pos = segment.find(day_token)
+        if day_pos >= 0:
+            spans.append((day_pos, day_pos + len(day_token)))
+        room = segment
+        for start_pos, end_pos in sorted(spans, reverse=True):
+            room = room[:start_pos] + room[end_pos:]
+        room = room.strip(" \t,，、;；-")
+        for match in period_matches:
+            low = int(match.group(1))
+            high = int(match.group(2)) if match.group(2) else low
+            if low > high:
+                low, high = high, low
+            if low <= 0:
+                continue
+            slots.append(CourseSlot(
+                day=day,
+                start=low,
+                end=high,
+                weeks=weeks,
+                weeks_text=weeks_text,
+                room=room,
+                raw=segment,
+            ))
+    return tuple(slots)
+
+
+def slot_overlap(first: CourseSlot, second: CourseSlot) -> bool:
+    """两段上课时间是否冲突：同一天、节次重叠、周次有交集（未知视为全周）。"""
+    if first.day != second.day or first.day <= 0:
+        return False
+    if first.start > second.end or second.start > first.end:
+        return False
+    if first.weeks and second.weeks:
+        return not first.weeks.isdisjoint(second.weeks)
+    return True
+
 
 def parse_course_time_slots(teaching_place: Any) -> frozenset:
     """解析 ``teachingPlace`` 文案 → ``{(日次, 节次), ...}`` 的集合。
@@ -42,31 +175,13 @@ def parse_course_time_slots(teaching_place: Any) -> frozenset:
 
     日次用 1~7 表示周一~周日；节次为节序号整数（``5-6节`` 展开 5、6 两节）。
     返回 ``frozenset``：空集表示无法判定上课时间（调用方应放行、不参与
-    时间筛选/冲突判定）。
+    时间筛选/冲突判定）。周次与地点信息见 :func:`parse_teaching_slots`。
     """
-    slots = set()
-    text = _s(teaching_place)
-    if not text:
-        return frozenset()
-    for segment in text.split(";"):
-        day = 0
-        for index, name in enumerate(WEEKDAY_NAMES, start=1):
-            if name in segment:
-                day = index
-                break
-        else:
-            if "周天" in segment:
-                day = 7
-        if not day:
-            continue
-        for start, end in _PERIOD_RE.findall(segment):
-            low = int(start)
-            high = int(end) if end else low
-            if low > high:
-                low, high = high, low
-            for period in range(low, high + 1):
-                slots.add((day, period))
-    return frozenset(slots)
+    return frozenset(
+        (slot.day, period)
+        for slot in parse_teaching_slots(teaching_place)
+        for period in slot.periods
+    )
 
 
 def time_slots_conflict(first: frozenset, second: frozenset) -> bool:
