@@ -105,9 +105,34 @@ jobs:
           DUFS_USER: ${{ secrets.DUFS_USER }}
           DUFS_PASSWORD: ${{ secrets.DUFS_PASSWORD }}
         run: |
-          $base = $Env:DUFS_URL.TrimEnd('/')
-          $auth = "$($Env:DUFS_USER):$($Env:DUFS_PASSWORD)"
+          function Publish-File {
+            param([string]$Path, [string]$Url)
+            if (-not (Test-Path -LiteralPath $Path)) {
+              Write-Error "待上传文件不存在: $Path"
+              exit 1
+            }
+            $size = (Get-Item -LiteralPath $Path).Length
+            Write-Host "开始上传 ($([math]::Round($size / 1MB, 2)) MB): $Path -> $Url"
+            curl --fail --silent --show-error `
+              --http1.1 `
+              --retry 5 --retry-delay 15 --retry-all-errors `
+              --connect-timeout 30 --max-time 7200 `
+              --speed-limit 1024 --speed-time 120 `
+              --user "$($Env:DUFS_USER):$($Env:DUFS_PASSWORD)" `
+              -T "$Path" "$Url"
+            if ($LASTEXITCODE -ne 0) {
+              Write-Error "上传失败 (curl exit $LASTEXITCODE): $Path -> $Url"
+              exit 1
+            }
+            Write-Host "已上传: $Url"
+          }
 
-          curl --fail --silent --show-error --user $auth -T "index.json"     "$base/code/${{ env.PROGRAM_NAME }}/index.json"
-          curl --fail --silent --show-error --user $auth -T "${{ env.PROGRAM_NAME }}_${{ steps.check_output.outputs.version }}.zip" "$base/code/${{ env.PROGRAM_NAME }}/${{ env.PROGRAM_NAME }}.zip"
-          curl --fail --silent --show-error --user $auth -T "${{ env.PROGRAM_NAME }}_${{ steps.check_output.outputs.version }}_setup.exe" "$base/code/${{ env.PROGRAM_NAME }}/${{ env.PROGRAM_NAME }}_setup.exe"
+          $base = $Env:DUFS_URL.TrimEnd('/')
+          $version = "${{ steps.check_output.outputs.version }}"
+          $zipPath = "${{ env.PROGRAM_NAME }}_${version}.zip"
+          $setupPath = "${{ env.PROGRAM_NAME }}_${version}_setup.exe"
+
+          # 先传大文件、最后更新 index.json，避免资产上传失败时提前切换线上版本号
+          Publish-File -Path $zipPath -Url "$base/code/${{ env.PROGRAM_NAME }}/${{ env.PROGRAM_NAME }}.zip"
+          Publish-File -Path $setupPath -Url "$base/code/${{ env.PROGRAM_NAME }}/${{ env.PROGRAM_NAME }}_setup.exe"
+          Publish-File -Path "index.json" -Url "$base/code/${{ env.PROGRAM_NAME }}/index.json"
